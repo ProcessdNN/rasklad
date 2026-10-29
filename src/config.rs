@@ -248,8 +248,12 @@ mod imp {
     }
 
     pub fn load() -> Config {
-        let path = config_path();
-        match fs::read_to_string(&path) {
+        load_from(&config_path())
+    }
+
+    /// Split out so the "no file yet" path can be tested.
+    pub fn load_from(path: &std::path::Path) -> Config {
+        match fs::read_to_string(path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
             Err(_) => Config::default(),
         }
@@ -677,6 +681,13 @@ pub use imp::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_file_reads_as_the_defaults() {
+        let path = std::env::temp_dir().join("rasklad-no-such-config.json");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_from(&path).caps_combo, CapsCombo::Win);
+    }
 
     #[test]
     fn a_fresh_config_uses_win_caps() {

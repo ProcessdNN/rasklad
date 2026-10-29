@@ -272,7 +272,15 @@ fn main() {
         instance::Instance::Primary { _mutex, show, quit } => (show, (_mutex, quit)),
     };
 
-    let shared = Arc::new(shared::Shared::new(config::load()));
+    let config = config::load();
+    diag::log(&format!(
+        "config: caps={} autostart={} minimized={} enabled={}",
+        config.caps_combo.title(),
+        config.autostart.key(),
+        config.start_minimized,
+        config.enabled
+    ));
+    let shared = Arc::new(shared::Shared::new(config));
     diag::log(&format!(
         "start: {} elevated={} minimized={}",
         env!("CARGO_PKG_VERSION"),
