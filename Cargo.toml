@@ -1,9 +1,13 @@
 [package]
 name = "rasklad"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 description = "Rasklad — Windows keyboard layout switcher triggered by a custom hotkey (default: Caps Lock). Tray app."
 license = "GPL-3.0-only"
+
+# Keep test builds out of the installed app's settings and diagnostics.
+[features]
+preview-profile = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -13,10 +17,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 tray-icon = "0.20"
+raw-window-handle = "0.6"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
@@ -29,6 +36,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_TaskScheduler",
     "Win32_System_Variant",
     "Win32_System_Ole",
@@ -43,3 +51,6 @@ lto = "fat"
 codegen-units = 1
 opt-level = "z"
 strip = true
+
+[target.'cfg(not(windows))'.dev-dependencies]
+egui = "0.31"

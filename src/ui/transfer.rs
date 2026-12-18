@@ -333,7 +333,7 @@ impl Panel {
         }
 
         let mut action = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let label = if update.is_some() {
                 "Confirm Windows update & import"
             } else {

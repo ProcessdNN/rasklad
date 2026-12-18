@@ -9,13 +9,15 @@ does with that access, so you can decide whether that is acceptable.
 - Reads the virtual-key code of each press and whether Ctrl, Alt, Shift or Win
   are held. It does not build key sequences, does not record text and does not
   keep a history.
-- Swallows the trigger key, and every other Caps Lock press while Caps Lock is
-  the trigger.
-- Switches the layout by sending `WM_INPUTLANGCHANGEREQUEST` to the foreground
-  window, or by injecting `Win+Space` when that window runs elevated.
-- Writes three things: `%APPDATA%\rasklad\config.json`, the autostart entry you
-  selected, and, only when `RASKLAD_LOG` is set, a log file containing key
-  codes.
+- When enabled, handles the configured hotkey and pairs its release with the
+  original press. Disabling the hotkey leaves normal typing alone.
+- Requests the next layout from the foreground window, with `Win+Space` as
+  a fallback. Only an explicit Caps Lock combo requests a Caps Lock tap.
+- Stores settings under `%APPDATA%\rasklad`. Autostart can create a Run key,
+  shortcut or scheduled task, depending on the selected method.
+- **Copy diagnostics** includes counters for the configured hotkey, the log
+  path and up to 200 lines from the log. Debug logging is opt-in; a crash
+  can write a local panic report even when debug logging is off.
 
 ## What rasklad does not do
 

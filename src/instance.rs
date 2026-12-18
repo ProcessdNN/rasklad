@@ -19,15 +19,21 @@ pub enum Instance {
 /// Returns `Primary` for the first instance; for later instances it sets the
 /// "show" event on the running one and returns `Secondary`.
 pub fn acquire() -> Instance {
+    acquire_inner(true)
+}
+
+fn acquire_inner(show_existing: bool) -> Instance {
     unsafe {
         let mutex = match CreateMutexW(None, true, w!("rasklad-instance")) {
             Ok(m) => m,
             Err(_) => return Instance::Secondary,
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("rasklad-show")) {
-                let _ = SetEvent(ev);
-                let _ = CloseHandle(ev);
+            if show_existing {
+                if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("rasklad-show")) {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
             }
             let _ = CloseHandle(mutex);
             return Instance::Secondary;
@@ -84,7 +90,7 @@ pub fn wait_until_free(timeout: std::time::Duration) -> bool {
 pub fn acquire_primary_wait(max_ms: u64) -> Instance {
     let start = std::time::Instant::now();
     loop {
-        match acquire() {
+        match acquire_inner(false) {
             primary @ Instance::Primary { .. } => return primary,
             Instance::Secondary => {
                 if start.elapsed().as_millis() as u64 >= max_ms {

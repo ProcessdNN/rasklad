@@ -38,7 +38,11 @@ fn path() -> Option<&'static PathBuf> {
             return Some(PathBuf::from(custom));
         }
         let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(base).join("rasklad").join("rasklad.log"))
+        Some(
+            PathBuf::from(base)
+                .join(config::PROFILE_DIR)
+                .join("rasklad.log"),
+        )
     })
     .as_ref()
 }
@@ -145,7 +149,7 @@ pub fn install_panic_hook() {
 pub fn report(cfg: &Config) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Rasklad {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(out, "Windows: {}", windows_version());
+    let _ = writeln!(out, "Windows: {}", crate::windows_version::read());
     let _ = writeln!(out, "Architecture: {}", std::env::consts::ARCH);
     let _ = writeln!(
         out,
@@ -158,7 +162,17 @@ pub fn report(cfg: &Config) -> String {
     );
     let _ = writeln!(out, "Enabled: {}", cfg.enabled);
     let _ = writeln!(out, "Hotkey: {}", cfg.hotkey.display());
+    let _ = writeln!(
+        out,
+        "Raw keyboard removal: {}",
+        crate::raw_keyboard::status()
+    );
     let _ = writeln!(out, "Caps combo: {}", cfg.caps_combo.title());
+    let _ = writeln!(
+        out,
+        "Hotkey this run, outside Record: {}",
+        crate::hook::trigger_report()
+    );
     let _ = writeln!(out, "Autostart: {}", cfg.autostart.title());
     let _ = writeln!(out, "Start minimized: {}", cfg.start_minimized);
     let _ = writeln!(
@@ -200,21 +214,6 @@ fn tail(count: usize) -> Option<String> {
     Some(out)
 }
 
-fn windows_version() -> String {
-    use winreg::enums::HKEY_LOCAL_MACHINE;
-
-    let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-    let Ok(key) = key else {
-        return "unknown".to_string();
-    };
-    let product: String = key.get_value("ProductName").unwrap_or_default();
-    let display: String = key.get_value("DisplayVersion").unwrap_or_default();
-    let build: String = key.get_value("CurrentBuild").unwrap_or_default();
-    let revision: u32 = key.get_value("UBR").unwrap_or(0);
-    format!("{product} {display} (build {build}.{revision})")
-}
-
 fn timestamp() -> String {
     let st = unsafe { GetLocalTime() };
     format!(
@@ -231,6 +230,7 @@ mod tests {
     fn report_mentions_the_version_and_config() {
         let text = report(&Config::default());
         assert!(text.contains(env!("CARGO_PKG_VERSION")));
+        assert!(text.lines().any(|line| line.starts_with("Windows: ")));
         assert!(text.contains("Hotkey:"));
         assert!(text.contains("Start minimized:"));
     }

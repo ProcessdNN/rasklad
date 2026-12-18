@@ -7,11 +7,11 @@
 
 #![cfg(windows)]
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub fn is_elevated() -> bool {
@@ -157,9 +157,6 @@ pub(crate) fn same_user_as(pid: u32) -> bool {
 /// Ask for the existing task-only operation. No paths or arguments come from
 /// the transfer. Nothing in HKCU or the Startup folder runs in this helper.
 fn run_task_helper(enable: bool, minimized: bool) -> Result<(), &'static str> {
-    use windows::core::HSTRING;
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-
     let exe = std::env::current_exe().map_err(|_| "Could not locate Rasklad.")?;
     let file = HSTRING::from(exe.as_os_str());
     let method = if enable { "task" } else { "none" };
@@ -240,29 +237,114 @@ pub(crate) fn apply_autostart(
     })
 }
 
-/// Ask the shell to start a second, elevated copy. Returns true when the
-/// launch was accepted; the caller should then exit so the single-instance
-/// guard hands control to the new process.
-pub fn relaunch_elevated() -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => return false,
+use crate::startup::HandoffError;
+
+impl crate::Handoff {
+    fn event_name(self) -> HSTRING {
+        HSTRING::from(format!(
+            r"Local\rasklad-ready-{}-{:032x}",
+            self.requester, self.cookie
+        ))
+    }
+}
+
+/// The child checks its own token before the existing instance may exit.
+/// The event only acknowledges this handoff. It grants no permissions and
+/// carries no paths, commands or settings across the elevation boundary.
+pub(crate) fn confirm_handoff(request: crate::Handoff) -> Result<(), HandoffError> {
+    crate::startup::check_handoff(
+        is_elevated(),
+        || same_user_as(request.requester),
+        || unsafe {
+            let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &request.event_name()) else {
+                return false;
+            };
+            let event = OwnedHandle(event);
+            SetEvent(event.0).is_ok()
+        },
+    )
+}
+
+/// The remembered startup choice can reach the shell before the GUI has
+/// initialized COM. Balance initialization on both early and interactive paths.
+struct ShellApartment;
+
+impl Drop for ShellApartment {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+    }
+}
+
+/// Hand over only after the new copy acknowledges approval for this account.
+/// Keep the standard instance open on cancellation, failure or timeout.
+pub fn relaunch_elevated() -> Result<(), String> {
+    use windows::Win32::System::Com::{CoCreateGuid, CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::SEE_MASK_NOASYNC;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .map_err(|e| format!("Could not initialize the Windows shell: {e}"))?;
+    let _apartment = ShellApartment;
+    let exe = std::env::current_exe().map_err(|e| format!("Could not locate Rasklad: {e}"))?;
+    let file = HSTRING::from(exe.as_os_str());
+    let request = crate::Handoff {
+        requester: std::process::id(),
+        cookie: unsafe { CoCreateGuid() }
+            .map_err(|e| format!("Could not prepare the relaunch: {e}"))?
+            .to_u128(),
     };
-    let exe_w: Vec<u16> = exe
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let args = HSTRING::from(format!(
+        "--elevated {} {:032x}",
+        request.requester, request.cookie
+    ));
     unsafe {
-        (ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            w!("--elevated"),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-        .0 as usize)
-            > 32
+        let ready = OwnedHandle(
+            CreateEventW(None, true, false, &request.event_name())
+                .map_err(|e| format!("Could not prepare the relaunch: {e}"))?,
+        );
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Err("The relaunch request is already in use.".into());
+        }
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info).map_err(|e| {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                "Windows approval was cancelled.".into()
+            } else {
+                format!("Windows could not launch Rasklad as administrator: {e}")
+            }
+        })?;
+        if info.hProcess.is_invalid() {
+            return Err("Windows did not return a handle to the new process.".into());
+        }
+        let child = OwnedHandle(info.hProcess);
+        let wait = WaitForMultipleObjects(&[ready.0, child.0], false, 10_000);
+        if wait == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        if wait == WAIT_TIMEOUT {
+            return Err("The new process did not confirm the relaunch in time.".into());
+        }
+        if wait.0 != WAIT_OBJECT_0.0 + 1 {
+            return Err(format!(
+                "Could not wait for the new process: {}",
+                windows::core::Error::from_win32()
+            ));
+        }
+        let mut code = 0;
+        GetExitCodeProcess(child.0, &mut code)
+            .map_err(|e| format!("Could not read the new process status: {e}"))?;
+        Err(match code as i32 {
+            c if c == HandoffError::NotElevated as i32 => "The new process did not receive administrator rights.".into(),
+            c if c == HandoffError::UnverifiedUser as i32 => "Could not verify the same Windows account. Approve with the account running Rasklad.".into(),
+            c if c == HandoffError::NoHandoff as i32 => "The new process could not confirm the handoff.".into(),
+            _ => format!("The new process exited before it was ready (code {code})."),
+        })
     }
 }

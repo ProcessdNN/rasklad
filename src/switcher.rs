@@ -14,10 +14,10 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
+    GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
 };
 
 /// dwExtraInfo tag stamped on every keystroke we inject, so the keyboard
@@ -27,31 +27,32 @@ pub const INJECTED_TAG: usize = 0x524B4C44; // "RKLD"
 
 /// Switch the keyboard layout of the foreground window to the next one.
 ///
-/// Runs on a helper thread: the caller is the low-level keyboard hook, which
-/// has to return within a few milliseconds or Windows silently unhooks it.
-pub fn switch_layout() {
-    std::thread::spawn(|| {
-        if !switch_via_message() {
-            switch_via_hotkey();
-        }
-    });
+/// Runs on the hotkey action thread, never the hook callback.
+pub fn switch_layout(fg: HWND, current: impl Fn() -> bool) {
+    if matches!(switch_via_message(fg, &current), MessageOutcome::Fallback) && current() {
+        switch_via_hotkey(&current);
+    }
+}
+
+enum MessageOutcome {
+    Applied,
+    Fallback,
+    Stale,
 }
 
 /// Ask the foreground window to activate `next_layout`.
-fn switch_via_message() -> bool {
+fn switch_via_message(fg: HWND, current: &impl Fn() -> bool) -> MessageOutcome {
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return false;
-        }
         let tid = GetWindowThreadProcessId(fg, None);
         if tid == 0 {
-            return false;
+            return MessageOutcome::Fallback;
         }
         let Some(next) = next_layout(GetKeyboardLayout(tid)) else {
-            return false;
+            return MessageOutcome::Fallback;
         };
-        crate::diag::log(&format!("switch: fg={:?} next={:?}", fg.0, next.0));
+        if !current() {
+            return MessageOutcome::Stale;
+        }
         if PostMessageW(
             Some(fg),
             WM_INPUTLANGCHANGEREQUEST,
@@ -60,7 +61,7 @@ fn switch_via_message() -> bool {
         )
         .is_err()
         {
-            return false;
+            return MessageOutcome::Fallback;
         }
         // The target thread applies it when it next pumps messages; a busy
         // UI thread can take a while, so allow up to ~200 ms before giving
@@ -69,13 +70,16 @@ fn switch_via_message() -> bool {
         // double-toggle.
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(10));
+            if !current() {
+                return MessageOutcome::Stale;
+            }
             if GetKeyboardLayout(tid) == next {
                 crate::diag::log("switch: ok via message");
-                return true;
+                return MessageOutcome::Applied;
             }
         }
-        crate::diag::log("switch: message ignored, falling back to Win+Space");
-        false
+        crate::diag::log("switch: message not confirmed");
+        MessageOutcome::Fallback
     }
 }
 
@@ -100,23 +104,18 @@ fn next_layout(current: HKL) -> Option<HKL> {
 /// Fallback: inject Win+Space — the one switch shortcut that always works and
 /// cannot be unbound. It does flash the language overlay, so it is only used
 /// when the message above could not be delivered.
-fn switch_via_hotkey() {
-    send_combo(&[VK_LWIN.0], VK_SPACE.0);
+fn switch_via_hotkey(current: &impl Fn() -> bool) {
+    send_combo(&[VK_LWIN.0], VK_SPACE.0, current);
 }
 
-/// Inject a single key tap (down+up), tagged as ours.
-///
-/// Injected from a helper thread, never from inside the keyboard hook: a
-/// hook callback that calls `SendInput` re-enters the input pipeline and
-/// Windows can silently drop the hook (or stall it past
-/// `LowLevelHooksTimeout`), after which the hotkey stops working until the
-/// app is restarted.
-pub fn tap_key(vk: u32) {
-    std::thread::spawn(move || send(&[(vk as u16, true), (vk as u16, false)]));
+/// Inject one tagged Caps tap on the hotkey action thread. SendInput must
+/// not run on the hook thread because it re-enters the input pipeline.
+pub fn toggle_caps(current: impl Fn() -> bool) {
+    send(&[(VK_CAPITAL.0, true), (VK_CAPITAL.0, false)], &current);
 }
 
 /// Press mods, tap `key`, release mods.
-fn send_combo(mods: &[u16], key: u16) {
+fn send_combo(mods: &[u16], key: u16, current: &impl Fn() -> bool) {
     let mut seq = Vec::with_capacity(2 + mods.len() * 2);
     for &m in mods {
         seq.push((m, true));
@@ -126,10 +125,10 @@ fn send_combo(mods: &[u16], key: u16) {
     for &m in mods.iter().rev() {
         seq.push((m, false));
     }
-    send(&seq);
+    send(&seq, current);
 }
 
-fn send(seq: &[(u16, bool)]) {
+fn send(seq: &[(u16, bool)], current: &impl Fn() -> bool) {
     let inputs: Vec<INPUT> = seq
         .iter()
         .map(|&(vk, down)| INPUT {
@@ -149,7 +148,10 @@ fn send(seq: &[(u16, bool)]) {
             },
         })
         .collect();
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    // SendInput has no target window. Recheck after preparing the input.
+    if current() {
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
     }
 }

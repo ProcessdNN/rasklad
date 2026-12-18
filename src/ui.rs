@@ -18,15 +18,22 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::assets;
-use crate::config::{self, AutostartMethod, CapsCombo, Config};
+use crate::config::{self, Accent, AccentColor, AutostartMethod, CapsCombo, Config, Surface};
 use crate::elevation;
 use crate::hotkey::Hotkey;
 use crate::settings_transfer::{AutostartUpdate, Transfer};
 use crate::shared::{CaptureResult, Shared};
+use crate::startup::{Action as StartupAction, AdminPreference, Answer};
 use crate::winshow;
 use crate::worker::{self, menu_id, WorkerCmd};
 
+mod accent_picker;
+mod child_window;
+mod layout;
+mod title_bar;
 mod transfer;
+
+use child_window::ChildWindow;
 
 type ImportResult = Result<&'static str, &'static str>;
 
@@ -67,10 +74,43 @@ fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         );
         let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let center = egui::pos2(circle_x, rect.center().y);
-        ui.painter()
-            .circle(center, 0.75 * radius, visuals.bg_fill, visuals.fg_stroke);
+        let (fill, stroke) = crate::theme::switch_thumb(ui.visuals(), &visuals);
+        ui.painter().circle(center, 0.75 * radius, fill, stroke);
     }
     response
+}
+
+fn palette_row<T: Copy + PartialEq, const N: usize>(
+    ui: &mut egui::Ui,
+    label: &str,
+    current: T,
+    choices: [T; N],
+    name: fn(T) -> &'static str,
+    color: egui::Color32,
+    edit_label: &'static str,
+) -> (Option<T>, bool) {
+    ui.horizontal_wrapped(|ui| {
+        let label_id = explanation(ui, label).id;
+        let mut picked = None;
+        egui::ComboBox::from_id_salt(label)
+            .width(86.0)
+            .selected_text(name(current))
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    if ui
+                        .selectable_label(current == choice, name(choice))
+                        .clicked()
+                    {
+                        picked = Some(choice);
+                    }
+                }
+            })
+            .response
+            .labelled_by(label_id);
+        let edit = accent_picker::edit_button_for(ui, color, edit_label).clicked();
+        (picked, edit)
+    })
+    .inner
 }
 
 /// Entries of the ⋯ menu. `Exit` is drawn after a separator.
@@ -83,8 +123,8 @@ enum MenuAction {
 }
 
 const MENU_ITEMS: [(MenuAction, &str); 4] = [
-    (MenuAction::Autostart, "Autostart…"),
-    (MenuAction::Advanced, "Advanced…"),
+    (MenuAction::Autostart, "Autostart"),
+    (MenuAction::Advanced, "Settings"),
     (MenuAction::Transfer, "Import / Export Settings…"),
     (MenuAction::Exit, "Exit"),
 ];
@@ -99,47 +139,18 @@ fn menu_font() -> egui::FontId {
     egui::FontId::proportional(13.5)
 }
 
-/// A child window (Autostart / Advanced) that is only revealed once the OS
-/// window really has the size we asked for.
-///
-/// winit creates a new window at the system default size (1440x789 here) and
-/// applies `with_inner_size` a frame or two later, so a window that is shown
-/// at creation flashes as a big empty rectangle first. Creating it hidden
-/// and showing it once the size matches removes that flash.
-#[derive(Default)]
-struct ChildWindow {
-    shown: bool,
-    polls: u32,
-}
-
-impl ChildWindow {
-    fn reset(&mut self) {
-        self.shown = false;
-        self.polls = 0;
+/// Reapply a title color once a newly created native child can be shown.
+fn ready_child(
+    window: &mut ChildWindow,
+    ctx: &egui::Context,
+    captions: &mut crate::caption::Native,
+) -> bool {
+    let was_shown = window.shown;
+    let ready = window.ready(ctx);
+    if ready && !was_shown {
+        captions.windows_changed();
     }
-
-    /// True when the caller should paint (and the window is ready to show).
-    ///
-    /// The window is painted hidden for a couple of frames first: the first
-    /// frame measures the content, the next one applies the height, and only
-    /// then is the window shown - otherwise it would appear at the guess size
-    /// and jump.
-    fn ready(&mut self, ctx: &egui::Context) -> bool {
-        if self.shown {
-            return true;
-        }
-        self.polls += 1;
-        let mapped = ctx.input(|i| i.viewport().inner_rect).is_some();
-        // The cap matters: without it a viewport that never reports its rect
-        // would keep this loop asking for repaints and spin a core forever.
-        if (mapped && self.polls >= 3) || self.polls >= 30 {
-            self.shown = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            return true;
-        }
-        ctx.request_repaint();
-        false
-    }
+    ready
 }
 
 /// A small folder glyph that opens the log folder.
@@ -189,88 +200,28 @@ struct Fade {
     started: f64,
 }
 
-/// Colour for a warning that has to stay readable on either background.
 fn warn_color(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode {
+    let v = ui.visuals();
+    let color = if v.dark_mode {
         egui::Color32::from_rgb(240, 180, 90)
     } else {
         egui::Color32::from_rgb(145, 90, 0)
-    }
+    };
+    crate::theme::make_readable(color, v.panel_fill, 4.5)
 }
 
-/// Same for errors: the dark theme's light red disappears on a white panel.
 fn error_color(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode {
+    let v = ui.visuals();
+    let color = if v.dark_mode {
         egui::Color32::LIGHT_RED
     } else {
         egui::Color32::from_rgb(170, 30, 30)
-    }
-}
-
-/// A hint that should not draw attention.
-fn quiet_color(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode {
-        egui::Color32::from_rgb(150, 150, 150)
-    } else {
-        egui::Color32::from_rgb(110, 110, 110)
-    }
-}
-
-/// Space kept under the last widget of a child window.
-const WINDOW_BOTTOM_PADDING: f32 = 12.0;
-
-/// Tallest a child window is allowed to grow, a guard against a layout that
-/// reports a bigger size every frame.
-const WINDOW_MAX_HEIGHT: f32 = 900.0;
-
-/// Resize a child window to its content, keeping the width fixed.
-///
-/// The height comes from the layout cursor, not from `Ui::min_rect`:
-/// `CentralPanel` paints a background over the whole window and expands the
-/// minimum rect to match, so measuring that would feed the window size back
-/// into itself and make it grow a few pixels every frame.
-fn fit_height(ctx: &egui::Context, ui: &egui::Ui, width: f32) {
-    let Some(inner) = ctx.input(|i| i.viewport().inner_rect) else {
-        return;
     };
-    // `Ui` rects of a child viewport start at the window origin, so the top
-    // of the available rect is the panel margin itself.
-    let margin = ui.max_rect().top().max(0.0);
-    let content = (ui.cursor().top() - margin).max(0.0);
-    let target = (content + 2.0 * margin + WINDOW_BOTTOM_PADDING).min(WINDOW_MAX_HEIGHT);
-    if (inner.height() - target).abs() > 1.0 {
-        crate::diag::log(&format!(
-            "window fit: {:.0} -> {target:.0} px",
-            inner.height()
-        ));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, target)));
-    }
+    crate::theme::make_readable(color, v.panel_fill, 4.5)
 }
 
-/// Hyperlink-styled label: light gray, easing to white on hover.
-fn link_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let font_id = egui::FontId::proportional(13.5);
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font_id.clone(), egui::Color32::WHITE);
-    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
-    let t = ui.ctx().animate_value_with_time(
-        response.id,
-        if response.hovered() { 1.0 } else { 0.0 },
-        0.15,
-    );
-    let gray = (175.0 + (245.0 - 175.0) * t) as u8;
-    let color = egui::Color32::from_gray(gray);
-    if ui.is_rect_visible(rect) {
-        ui.painter()
-            .text(rect.min, egui::Align2::LEFT_TOP, text, font_id, color);
-        let y = rect.bottom() - 1.0;
-        ui.painter().line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            egui::Stroke::new(1.0_f32, color),
-        );
-    }
-    response
+fn quiet_color(ui: &egui::Ui) -> egui::Color32 {
+    crate::theme::quiet_text(ui.visuals())
 }
 
 pub struct App {
@@ -283,6 +234,7 @@ pub struct App {
     /// Why the last captured combo was refused (shown while recording).
     record_hint: Option<String>,
     admin_status: Option<String>,
+    startup_remember: Option<bool>,
     transfer: Option<transfer::Panel>,
     transfer_win: ChildWindow,
     import_result: Option<Receiver<ImportResult>>,
@@ -293,6 +245,12 @@ pub struct App {
     autostart_note: Option<String>,
     autostart_win: ChildWindow,
     advanced_open: bool,
+    system_colors: crate::theme::SystemColors,
+    accent_picker: Option<accent_picker::Picker>,
+    accent_win: ChildWindow,
+    title_draft: Option<config::TitleBar>,
+    title_win: ChildWindow,
+    captions: crate::caption::Native,
     /// When the reset button was armed, so the "Sure?" state can expire.
     reset_armed: Option<f64>,
     /// The confirmation window is open.
@@ -328,7 +286,11 @@ impl App {
         worker: JoinHandle<()>,
         icon: Arc<egui::IconData>,
         start_hidden: bool,
+        startup: StartupAction,
+        system_colors: crate::theme::SystemColors,
     ) -> Self {
+        crate::raw_keyboard::release_winit_keyboard();
+
         // Verify the autostart entry at startup: the registry value, the
         // shortcut or the scheduled task outlives the exe it points at, so
         // after an update it can point at an old build or be an empty
@@ -428,7 +390,11 @@ impl App {
             elevated: elevation::is_elevated(),
             recording: false,
             record_hint: None,
-            admin_status: None,
+            startup_remember: (startup == StartupAction::ShowPrompt).then_some(false),
+            admin_status: match startup {
+                StartupAction::ApprovalFailed(error) => Some(error),
+                _ => None,
+            },
             transfer: None,
             transfer_win: ChildWindow::default(),
             import_result: None,
@@ -438,6 +404,12 @@ impl App {
             autostart_note: None,
             autostart_win: ChildWindow::default(),
             advanced_open: false,
+            system_colors,
+            accent_picker: None,
+            accent_win: ChildWindow::default(),
+            title_draft: None,
+            title_win: ChildWindow::default(),
+            captions: crate::caption::Native::default(),
             reset_armed: None,
             confirm_open: false,
             confirm_win: ChildWindow::default(),
@@ -623,15 +595,18 @@ impl App {
     }
 
     fn transfer_viewport(&mut self, ctx: &egui::Context, cfg: &Config) {
-        let builder = self
-            .child_builder(ctx, "Import / Export Settings", [340.0, 330.0])
-            .with_visible(self.transfer_win.shown);
+        let builder = self.child_builder(
+            ctx,
+            "Import / Export Settings",
+            [340.0, 330.0],
+            self.transfer_win.shown,
+        );
         let mut action = None;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("settings-transfer-window"),
             builder,
             |ctx, _class| {
-                if !self.transfer_win.ready(ctx) {
+                if !ready_child(&mut self.transfer_win, ctx, &mut self.captions) {
                     return;
                 }
                 let pending = self.import_result.is_some();
@@ -645,10 +620,8 @@ impl App {
                 }
                 if let Some(panel) = &mut self.transfer {
                     let blocked = self.shared.autostart_pending.load(Ordering::SeqCst);
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            action = panel.show(ui, cfg, pending, blocked, self.elevated);
-                        });
+                    layout::panel(ctx, |ui| {
+                        action = panel.show(ui, cfg, pending, blocked, self.elevated);
                     });
                 }
             },
@@ -674,9 +647,7 @@ impl App {
             if down && !was {
                 self.rec_down.insert(vk_code);
                 if vk_code == crate::vk::VK_ESCAPE {
-                    self.recording = false;
-                    self.record_hint = None;
-                    self.shared.capturing.store(false, Ordering::SeqCst);
+                    self.stop_recording();
                     return;
                 }
                 if crate::vk::is_modifier(vk_code) {
@@ -691,9 +662,7 @@ impl App {
                 };
                 match hotkey.validate() {
                     Ok(()) => {
-                        self.recording = false;
-                        self.record_hint = None;
-                        self.shared.capturing.store(false, Ordering::SeqCst);
+                        self.stop_recording();
                         self.set_hotkey(hotkey);
                         return;
                     }
@@ -709,8 +678,7 @@ impl App {
     }
 
     fn stop_recording(&mut self) {
-        self.shared.capturing.store(false, Ordering::SeqCst);
-        self.shared.capture.lock().unwrap().take();
+        self.shared.recording.stop();
         self.recording = false;
         self.record_hint = None;
         self.rec_down.clear();
@@ -731,37 +699,40 @@ impl App {
         std::process::exit(0);
     }
 
-    /// Center a child window builder on the main window.
+    /// Center a child when it opens, then leave both windows free to move.
     fn child_builder(
         &self,
         ctx: &egui::Context,
         title: &str,
         size: [f32; 2],
+        shown: bool,
     ) -> egui::ViewportBuilder {
-        let mut builder = egui::ViewportBuilder::default()
+        let builder = layout::viewport(size)
+            .with_visible(shown)
             .with_title(title)
-            .with_inner_size(size)
-            .with_resizable(false)
-            .with_maximize_button(false)
             .with_icon(self.icon.clone());
-        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
-            let c = outer.center();
-            builder = builder.with_position(egui::pos2(c.x - size[0] / 2.0, c.y - size[1] / 2.0));
+        if !shown {
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                let center = outer.center();
+                return builder.with_position(center - egui::Vec2::from(size) / 2.0);
+            }
         }
         builder
     }
 
     /// Ask the one question a reset cannot answer by itself.
     fn confirm_viewport(&mut self, ctx: &egui::Context) {
-        let width = 320.0;
-        let builder = self
-            .child_builder(ctx, "Reset settings", [width, 150.0])
-            .with_visible(self.confirm_win.shown);
+        let builder = self.child_builder(
+            ctx,
+            "Reset settings",
+            [320.0, 165.0],
+            self.confirm_win.shown,
+        );
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("reset-confirm-window"),
             builder,
             |ctx, _class| {
-                if !self.confirm_win.ready(ctx) {
+                if !ready_child(&mut self.confirm_win, ctx, &mut self.captions) {
                     return;
                 }
                 if ctx.input(|i| i.viewport().close_requested()) {
@@ -770,7 +741,7 @@ impl App {
                     self.confirm_win.reset();
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                layout::panel(ctx, |ui| {
                     ui.add_space(2.0);
                     explanation(ui, "Reset everything to its defaults?");
                     ui.add_space(4.0);
@@ -784,7 +755,7 @@ impl App {
                     ui.add_space(8.0);
                     explanation(ui, "Remove the autostart entry as well?");
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Keep autostart").clicked() {
                             self.reset_settings(ctx, false);
                         }
@@ -796,7 +767,6 @@ impl App {
                             self.confirm_win.reset();
                         }
                     });
-                    fit_height(ctx, ui, width);
                 });
             },
         );
@@ -823,6 +793,7 @@ impl App {
             return;
         }
         worker::refresh_tray(&self.shared, &self.cmds);
+        self.shared.theme_dirty.store(true, Ordering::SeqCst);
         crate::diag::log("settings reset");
 
         self.confirm_open = false;
@@ -838,48 +809,292 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn startup_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut remember) = self.startup_remember else {
+            return;
+        };
+        let mut answer = None;
+        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            answer = Some(Answer::Dismiss);
+        } else {
+            layout::panel(ctx, |ui| {
+                ui.add_space(4.0);
+                explanation(ui, "Run Rasklad as administrator?");
+                explanation(
+                    ui,
+                    "This lets the hotkey work in administrator windows. Windows may ask for approval.",
+                );
+                ui.add_space(4.0);
+                ui.checkbox(&mut remember, "Don't ask again");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let busy = self.shared.autostart_pending.load(Ordering::SeqCst);
+                    if ui.add_enabled(!busy, egui::Button::new("Yes")).clicked() {
+                        answer = Some(Answer::Yes);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(Answer::No);
+                    }
+                });
+            });
+        }
+        let Some(answer) = answer else {
+            self.startup_remember = Some(remember);
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        };
+
+        self.startup_remember = None;
+        let (request, preference) = answer.decision(remember);
+        let result = request.then(elevation::relaunch_elevated);
+        if let Some(preference) = preference.filter(|_| !matches!(result, Some(Err(_)))) {
+            self.save_settings(|cfg| Config {
+                startup_admin: preference,
+                ..cfg.clone()
+            });
+        }
+        match result {
+            Some(Ok(())) => self.quit(),
+            Some(Err(error)) => self.admin_status = Some(error),
+            None => {}
+        }
+
+        layout::finish_startup_prompt(ctx);
+        ctx.request_repaint();
+    }
+
+    fn save_palette(&self, ctx: &egui::Context, update: impl FnOnce(&Config) -> Config) -> bool {
+        let saved = self.save_settings(update);
+        if saved {
+            self.shared.theme_dirty.store(true, Ordering::SeqCst);
+            ctx.request_repaint();
+        }
+        saved
+    }
+
+    fn open_picker(&mut self, kind: accent_picker::Kind, color: AccentColor) {
+        if self
+            .accent_picker
+            .as_ref()
+            .is_some_and(|p| p.kind() == kind)
+        {
+            self.accent_win.request_focus();
+            return;
+        }
+        self.accent_picker = Some(accent_picker::Picker::new(kind, color));
+        self.accent_win.reset();
+    }
+
+    fn accent_viewport(&mut self, ctx: &egui::Context, cfg: &Config) {
+        use accent_picker::{Action, Kind};
+        let Some(kind) = self.accent_picker.as_ref().map(|p| p.kind()) else {
+            return;
+        };
+        let title = match kind {
+            Kind::Accent => "Custom accent",
+            Kind::Surface => "Custom background",
+        };
+        let builder = self.child_builder(ctx, title, [320.0, 375.0], self.accent_win.shown);
+        let mut action = None;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("custom-color-window"),
+            builder,
+            |ctx, _class| {
+                if !ready_child(&mut self.accent_win, ctx, &mut self.captions) {
+                    return;
+                }
+                if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    action = Some(Action::Cancel);
+                    return;
+                }
+                if let Some(picker) = &mut self.accent_picker {
+                    let visuals = picker.visuals(cfg, self.system_colors);
+                    layout::panel_with_visuals(ctx, &visuals, |ui| {
+                        action = picker.show(ui);
+                        if self.shared.settings_save_failed.load(Ordering::SeqCst) {
+                            accent_picker::selectable_hint(
+                                ui,
+                                "Settings were not saved.",
+                                Some(error_color(ui)),
+                            );
+                        }
+                    });
+                    picker.paint_border(ctx, &visuals);
+                }
+            },
+        );
+        let close = match action {
+            Some(Action::Apply(color)) => self.save_palette(ctx, |cfg| match kind {
+                Kind::Accent => Config {
+                    accent: Accent::Custom,
+                    custom_accent: Some(color),
+                    ..cfg.clone()
+                },
+                Kind::Surface => Config {
+                    surface: Surface::Custom,
+                    custom_surface: Some(color),
+                    ..cfg.clone()
+                },
+            }),
+            Some(Action::Cancel) => true,
+            None => false,
+        };
+        if close {
+            self.accent_picker = None;
+            self.accent_win.reset();
+        }
+    }
+
+    fn palette_controls(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        use accent_picker::Kind;
+        let system = self.system_colors;
+        let accent = crate::theme::accent_color(cfg.accent, cfg.custom_accent, system);
+        let swatch = |c: egui::Color32| AccentColor([c.r(), c.g(), c.b()]);
+        let accent = accent.unwrap_or_else(|| swatch(ui.visuals().selection.bg_fill));
+        let render = |AccentColor([r, g, b])| egui::Color32::from_rgb(r, g, b);
+        let (choice, edit) = palette_row(
+            ui,
+            "Accent:",
+            cfg.accent,
+            Accent::ALL,
+            Accent::label,
+            render(accent),
+            "Edit custom accent",
+        );
+        if edit || (choice == Some(Accent::Custom) && cfg.custom_accent.is_none()) {
+            self.open_picker(Kind::Accent, cfg.custom_accent.unwrap_or(accent));
+        } else if let Some(preset) = choice.filter(|p| *p != cfg.accent) {
+            if self.save_palette(ui.ctx(), |cfg| Config {
+                accent: preset,
+                ..cfg.clone()
+            }) && self
+                .accent_picker
+                .as_ref()
+                .is_some_and(|p| p.kind() == Kind::Accent)
+            {
+                self.accent_picker = None;
+                self.accent_win.reset();
+            }
+        }
+
+        let panel = crate::theme::surface_color(cfg, system);
+        let (choice, edit) = palette_row(
+            ui,
+            "Background:",
+            cfg.surface,
+            Surface::ALL,
+            Surface::label,
+            panel,
+            "Edit custom background",
+        );
+        if edit || (choice == Some(Surface::Custom) && cfg.custom_surface.is_none()) {
+            self.open_picker(
+                Kind::Surface,
+                cfg.custom_surface.unwrap_or_else(|| swatch(panel)),
+            );
+        } else if let Some(preset) = choice.filter(|p| *p != cfg.surface) {
+            if self.save_palette(ui.ctx(), |cfg| Config {
+                surface: preset,
+                ..cfg.clone()
+            }) && self
+                .accent_picker
+                .as_ref()
+                .is_some_and(|p| p.kind() == Kind::Surface)
+            {
+                self.accent_picker = None;
+                self.accent_win.reset();
+            }
+        }
+
+        if ui.button("Title bar color…").clicked() {
+            if self.title_draft.is_none() {
+                self.title_draft = Some(cfg.title_bar);
+                self.title_win.reset();
+            } else {
+                self.title_win.request_focus();
+            }
+        }
+    }
+
     fn advanced_viewport(&mut self, ctx: &egui::Context, cfg: &Config) {
-        let width = 300.0;
-        let builder = self
-            .child_builder(ctx, "Advanced settings", [width, 120.0])
-            .with_visible(self.advanced_win.shown);
+        let builder = self.child_builder(
+            ctx,
+            "Advanced settings",
+            layout::ADVANCED_SIZE,
+            self.advanced_win.shown,
+        );
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("advanced-window"),
             builder,
             |ctx, _class| {
-                if !self.advanced_win.ready(ctx) {
+                if !ready_child(&mut self.advanced_win, ctx, &mut self.captions) {
                     return;
                 }
                 if ctx.input(|i| i.viewport().close_requested()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.advanced_open = false;
+                    self.title_draft = None;
+                    self.title_win.reset();
                     self.advanced_win.reset();
+                    self.accent_picker = None;
+                    self.accent_win.reset();
                     self.reset_armed = None;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                layout::panel(ctx, |ui| {
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new("Caps Lock toggles with:").selectable(true));
-                        egui::ComboBox::from_id_salt("caps-combo")
-                            .selected_text(cfg.caps_combo.title())
-                            .show_ui(ui, |ui| {
-                                for c in CapsCombo::ALL {
-                                    if ui
-                                        .selectable_label(cfg.caps_combo == c, c.title())
-                                        .clicked()
-                                    {
-                                        self.set_caps_combo(c);
-                                    }
+                    layout::choice(
+                        ui,
+                        "caps-combo",
+                        "Caps Lock toggles with:",
+                        cfg.caps_combo.title(),
+                        |ui| {
+                            for c in CapsCombo::ALL {
+                                if ui
+                                    .selectable_label(cfg.caps_combo == c, c.title())
+                                    .clicked()
+                                {
+                                    self.set_caps_combo(c);
                                 }
-                            });
-                    });
+                            }
+                        },
+                    );
+
+                    ui.add_space(8.0);
+                    self.palette_controls(ui, cfg);
+
+                    ui.add_space(8.0);
+                    let mut preference = cfg.startup_admin;
+                    layout::choice(
+                        ui,
+                        "startup-admin",
+                        "Administrator on launch:",
+                        preference.label(),
+                        |ui| {
+                            for choice in AdminPreference::ALL {
+                                ui.selectable_value(&mut preference, choice, choice.label());
+                            }
+                        },
+                    );
+                    if preference != cfg.startup_admin {
+                        self.save_settings(|cfg| Config {
+                            startup_admin: preference,
+                            ..cfg.clone()
+                        });
+                    }
+                    explanation(
+                        ui,
+                        "Applies when you open Rasklad yourself. Windows may ask for approval.",
+                    );
 
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(6.0);
 
                     let mut logging = crate::diag::is_enabled();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .checkbox(&mut logging, "Debug log (this session only)")
                             .changed()
@@ -937,8 +1152,6 @@ impl App {
                                 .size(11.0),
                         );
                     }
-
-                    fit_height(ctx, ui, width);
                 });
             },
         );
@@ -946,15 +1159,13 @@ impl App {
 
     fn autostart_viewport(&mut self, ctx: &egui::Context, cfg: &Config) {
         // Pop next to the main window instead of wherever the WM puts it.
-        let width = 320.0;
-        let builder = self
-            .child_builder(ctx, "Autostart", [width, 160.0])
-            .with_visible(self.autostart_win.shown);
+        let builder =
+            self.child_builder(ctx, "Autostart", [340.0, 225.0], self.autostart_win.shown);
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("autostart-window"),
             builder,
             |ctx, _class| {
-                if !self.autostart_win.ready(ctx) {
+                if !ready_child(&mut self.autostart_win, ctx, &mut self.captions) {
                     return;
                 }
                 if ctx.input(|i| i.viewport().close_requested()) {
@@ -966,7 +1177,7 @@ impl App {
                     self.autostart_note = None;
                     *self.shared.autostart_note.lock().unwrap() = None;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                layout::panel(ctx, |ui| {
                     ui.add_space(2.0);
 
                     let sel = if cfg.autostart != AutostartMethod::None {
@@ -989,27 +1200,21 @@ impl App {
                         });
 
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Method:");
-                            // Always enabled: pick the method first, then flip
-                            // the toggle — or switch methods while already on.
-                            egui::ComboBox::from_id_salt("autostart-method")
-                                .selected_text(sel.title())
-                                .show_ui(ui, |ui| {
-                                    for m in AutostartMethod::ALL {
-                                        let label = if m.requires_admin() {
-                                            format!("{} (recommended)", m.title())
-                                        } else {
-                                            m.title().to_string()
-                                        };
-                                        if ui.selectable_label(sel == m, label).clicked() {
-                                            self.autostart_sel = m;
-                                            if on {
-                                                self.set_autostart(ctx, m);
-                                            }
-                                        }
+                        // The method can be selected before turning autostart on.
+                        layout::choice(ui, "autostart-method", "Method:", sel.title(), |ui| {
+                            for m in AutostartMethod::ALL {
+                                let label = if m.requires_admin() {
+                                    format!("{} (recommended)", m.title())
+                                } else {
+                                    m.title().to_string()
+                                };
+                                if ui.selectable_label(sel == m, label).clicked() {
+                                    self.autostart_sel = m;
+                                    if on {
+                                        self.set_autostart(ctx, m);
                                     }
-                                });
+                                }
+                            }
                         });
 
                         ui.add_space(8.0);
@@ -1073,7 +1278,6 @@ impl App {
                         ui.add_space(6.0);
                         colored_explanation(ui, error_color(ui), err);
                     }
-                    fit_height(ctx, ui, width);
                 });
             },
         );
@@ -1132,7 +1336,7 @@ impl App {
                 ui.set_width(content_w);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let text_color = ui.visuals().text_color();
-                let hot_color = ui.visuals().strong_text_color();
+                let hot_color = ui.visuals().widgets.hovered.fg_stroke.color;
                 let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
                 let sep_color = ui.visuals().window_stroke().color.gamma_multiply(0.7);
 
@@ -1185,11 +1389,25 @@ impl App {
             self.menu_open = false;
             match action {
                 MenuAction::Transfer => {
-                    self.stop_recording();
-                    self.transfer.get_or_insert_with(transfer::Panel::default);
+                    if self.transfer.is_some() {
+                        self.transfer_win.request_focus();
+                    } else {
+                        self.stop_recording();
+                        self.transfer = Some(transfer::Panel::default());
+                    }
                 }
-                MenuAction::Autostart => self.autostart_open = true,
-                MenuAction::Advanced => self.advanced_open = true,
+                MenuAction::Autostart => {
+                    if self.autostart_open {
+                        self.autostart_win.request_focus();
+                    }
+                    self.autostart_open = true;
+                }
+                MenuAction::Advanced => {
+                    if self.advanced_open {
+                        self.advanced_win.request_focus();
+                    }
+                    self.advanced_open = true;
+                }
                 MenuAction::Exit => self.quit(),
             }
         }
@@ -1214,7 +1432,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(result) = self.import_result.as_ref() {
             let result = match result.try_recv() {
                 Ok(result) => Some(result),
@@ -1232,7 +1450,7 @@ impl eframe::App for App {
         }
 
         // Hotkey capture finished in the hook.
-        let capture = self.shared.capture.lock().unwrap().take();
+        let capture = self.shared.recording.take();
         if let Some(res) = capture.filter(|_| self.recording && self.transfer.is_none()) {
             match res {
                 CaptureResult::Captured(hk) => {
@@ -1260,7 +1478,10 @@ impl eframe::App for App {
         // Window close button hides to tray instead of exiting.
         // Windows said the theme or the accent changed.
         if self.shared.theme_dirty.swap(false, Ordering::SeqCst) {
-            let to = crate::theme::current();
+            let cfg = self.config();
+            self.system_colors = crate::theme::SystemColors::read();
+            self.captions.system_changed();
+            let to = crate::theme::preview(&cfg, None, None, self.system_colors);
             if crate::winshow::animations_enabled() {
                 self.fade = Some(Fade {
                     from: ctx.style().visuals.clone(),
@@ -1287,6 +1508,12 @@ impl eframe::App for App {
             }
         }
 
+        if self.startup_remember.is_some() {
+            self.sync_title_bars(ctx, frame, &self.config());
+            self.startup_prompt(ctx);
+            return;
+        }
+
         // The diagnostics report is built on a worker thread; copy it here,
         // where the egui output is actually collected.
         if let Some(text) = self.report_slot.lock().unwrap().take() {
@@ -1296,6 +1523,7 @@ impl eframe::App for App {
 
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.stop_recording();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.menu_open = false;
         }
@@ -1320,18 +1548,12 @@ impl eframe::App for App {
 
         let cfg = self.config();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        layout::main_panel(ctx, |ui| {
             // No in-window title — the title bar already says "Rasklad".
             // The settings button shares the subtitle row.
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new("Switch keyboard layout with a hotkey.").selectable(true));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // The menu is drawn by `menu_popup` — a measured width,
-                    // so labels never wrap, and anchored to this button.
-                    let resp = ui.button("Settings").on_hover_text("Settings menu");
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Settings menu")
-                    });
+                    let resp = layout::settings_button(ui);
                     self.menu_button_rect = resp.rect;
                     if resp.clicked() {
                         if self.menu_open {
@@ -1342,6 +1564,13 @@ impl eframe::App for App {
                             self.menu_opened_at = ctx.input(|i| i.time);
                         }
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new("Switch keyboard layout with a hotkey.")
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
                 });
             });
             ui.add_space(8.0);
@@ -1358,15 +1587,13 @@ impl eframe::App for App {
             });
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Hotkey:");
                 ui.monospace(cfg.hotkey.display());
                 if self.recording {
                     explanation(ui, "press keys…");
                     if ui.button("Cancel").clicked() {
-                        self.recording = false;
-                        self.record_hint = None;
-                        self.shared.capturing.store(false, Ordering::SeqCst);
+                        self.stop_recording();
                     }
                 } else {
                     if ui
@@ -1383,7 +1610,7 @@ impl eframe::App for App {
                             .copied()
                             .filter(|&vk| crate::hook::key_down(vk))
                             .collect();
-                        self.shared.capturing.store(true, Ordering::SeqCst);
+                        self.shared.recording.begin();
                     }
                     if ui.button("Reset").clicked() {
                         self.set_hotkey(Hotkey::default());
@@ -1401,25 +1628,17 @@ impl eframe::App for App {
             ui.separator();
             ui.add_space(4.0);
             ui.add(egui::Label::new("Lives in the system tray.").selectable(true));
-            if !self.elevated {
-                ui.add(
-                    egui::Label::new("Not running as administrator — layout switching")
-                        .selectable(true),
-                );
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new("won't work in elevated windows.").selectable(true));
-                    if !self.shared.autostart_pending.load(Ordering::SeqCst)
-                        && link_label(ui, "relaunch as admin").clicked()
-                    {
-                        if elevation::relaunch_elevated() {
-                            self.quit();
-                        } else {
-                            self.admin_status = Some(
-                                "relaunch failed — UAC prompt was declined or blocked".to_string(),
-                            );
-                        }
-                    }
-                });
+            if !self.elevated
+                && layout::main_admin_note(
+                    ui,
+                    !self.shared.autostart_pending.load(Ordering::SeqCst),
+                    crate::theme::admin_link_color,
+                )
+            {
+                match elevation::relaunch_elevated() {
+                    Ok(()) => self.quit(),
+                    Err(error) => self.admin_status = Some(error),
+                }
             }
             if let Some(err) = &self.admin_status {
                 colored_explanation(ui, error_color(ui), err.as_str());
@@ -1427,20 +1646,7 @@ impl eframe::App for App {
 
             if self.shared.settings_save_failed.load(Ordering::SeqCst) {
                 colored_explanation(ui, error_color(ui), "Settings were not saved.");
-                fit_height(ctx, ui, 340.0);
             }
-
-            // Version in the corner: painted, not laid out, so it costs no
-            // height and cannot be selected. It sits in the panel margin,
-            // clear of the text above it.
-            let corner = ui.max_rect().right_bottom() + egui::vec2(6.0, 5.0);
-            ui.painter().text(
-                corner,
-                egui::Align2::RIGHT_BOTTOM,
-                concat!("v", env!("CARGO_PKG_VERSION")),
-                egui::FontId::proportional(10.0),
-                ui.visuals().weak_text_color(),
-            );
         });
 
         if self.transfer.is_some() {
@@ -1452,12 +1658,20 @@ impl eframe::App for App {
         if self.advanced_open {
             self.advanced_viewport(ctx, &cfg);
         }
+        if self.accent_picker.is_some() {
+            self.accent_viewport(ctx, &cfg);
+        }
+        if self.title_draft.is_some() {
+            self.title_viewport(ctx, &cfg);
+        }
         if self.confirm_open {
             self.confirm_viewport(ctx);
         }
         if self.menu_open {
             self.menu_popup(ctx);
         }
+
+        self.sync_title_bars(ctx, frame, &cfg);
 
         // Repaint periodically so capture results and toggle state stay
         // fresh; tray/menu events additionally trigger request_repaint().
@@ -1579,7 +1793,8 @@ pub fn run(
     worker: JoinHandle<()>,
     show_event: HANDLE,
     visible: bool,
-) {
+    startup: StartupAction,
+) -> eframe::Result<()> {
     // Window/taskbar icon: 64px stays sharp on scaled displays and
     // Windows derives the 16px title-bar icon from it.
     let (rgba, w, h) = assets::icon_rgba(64);
@@ -1589,19 +1804,12 @@ pub fn run(
         height: h,
     });
 
-    // The admin warning takes ~60px at the bottom — don't reserve it
-    // when running elevated.
-    let height = if elevation::is_elevated() {
-        140.0
-    } else {
-        200.0
-    };
-
-    let mut viewport = egui::ViewportBuilder::default()
+    let size = layout::main_size(
+        startup == StartupAction::ShowPrompt,
+        elevation::is_elevated(),
+    );
+    let mut viewport = layout::viewport(size)
         .with_title("Rasklad")
-        .with_inner_size([340.0, height])
-        .with_resizable(false)
-        .with_maximize_button(false)
         .with_visible(visible)
         .with_icon(icon.clone());
     if !visible {
@@ -1617,24 +1825,34 @@ pub fn run(
     };
 
     let app_cmds = cmds.clone();
-    let _ = eframe::run_native(
+    eframe::run_native(
         "Rasklad",
         options,
         Box::new(move |cc| {
             // Only explanatory text is selectable; button/field labels aren't.
             cc.egui_ctx
                 .style_mut(|s| s.interaction.selectable_labels = false);
-            // Follow the Windows theme, and its accent colour with it.
-            cc.egui_ctx.set_visuals(crate::theme::current());
+            let system_colors = crate::theme::SystemColors::read();
+            let visuals =
+                crate::theme::preview(&shared.config.lock().unwrap(), None, None, system_colors);
+            cc.egui_ctx.set_visuals(visuals);
             spawn_events(
                 cc.egui_ctx.clone(),
                 shared.clone(),
                 app_cmds,
                 show_event.0 as usize,
             );
-            Ok(Box::new(App::new(shared, cmds, worker, icon, !visible)))
+            Ok(Box::new(App::new(
+                shared,
+                cmds,
+                worker,
+                icon,
+                !visible,
+                startup,
+                system_colors,
+            )))
         }),
-    );
+    )
 }
 
 /// Virtual keys polled while recording a hotkey. Covers letters, digits,

@@ -94,8 +94,8 @@ body:
 
         The log is written to %LOCALAPPDATA%\rasklad\rasklad.log. Logging can
         also be switched on for the current run from the settings window: the
-        menu in the top-right corner, then Advanced, then the debug switch -
-        the folder button next to it opens the file.
+        menu in the top-right corner, then Settings, then the debug switch.
+        The folder button next to it opens the log folder.
 
         It records events and decisions - startup, hotkey fires, switch
         results. It never contains what you type.

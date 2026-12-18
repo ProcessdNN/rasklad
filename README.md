@@ -23,10 +23,10 @@ the Windows tray, with no installer or network access.
 2. In a text editor, press `Caps Lock` to switch layouts. Press `Win+Caps` to
    toggle Caps Lock itself.
 3. For a different shortcut, open Rasklad and select **Record**. To start
-   Rasklad when you sign in, turn on **Settings > Autostart**.
+   Rasklad when you sign in, choose **⋯ → Autostart**.
 
 Close the window to keep Rasklad in the tray. Left-click the tray icon for
-settings, right-click for the menu, or middle-click to toggle the hotkey.
+the main window, right-click for the menu, or middle-click to toggle the hotkey.
 
 ## Features
 
@@ -46,10 +46,13 @@ settings, right-click for the menu, or middle-click to toggle the hotkey.
   Closing the window keeps the app running.
 - **One instance.** Launching the exe again opens the window of the running
   copy.
-- **Native colours.** The window follows the Windows light or dark theme and
-  takes its accent colour for selection, links and pressed buttons. Changing
-  either while it runs is picked up without a restart, and fades over in a
-  sixth of a second.
+- **Appearance.** Background and accent follow Windows by default. Choose a
+  preset or use the colour swatch to preview and apply a custom colour.
+  On Windows 11 the title bar follows the background with adjustable darkening
+  (67% by default). Select **Keep system title bar** to leave it to Windows.
+- **Startup choice.** On a normal manual launch, Rasklad can ask whether to
+  request administrator rights. Choose **No** to stay at standard permissions.
+  **Don't ask again** saves your choice. Windows still handles UAC approval.
 - **No network.** No telemetry, no update check, no HTTP client in the
   dependency tree.
 
@@ -59,10 +62,10 @@ settings, right-click for the menu, or middle-click to toggle the hotkey.
 |---|---|
 | Enabled | Master switch for the hotkey. |
 | Hotkey, Record | Press the combination. `Esc` cancels. |
-| **Settings** → Autostart | Registry Run key, Startup folder shortcut or a logon task. |
-| **Settings** → Advanced | Which combination toggles caps mode. |
-| **Settings** → Import / Export Settings | Copy selected settings or preview and apply settings from a line of text. |
-| **Settings** → Exit | Quit. Closing the window only hides it. |
+| ⋯ → Autostart | Registry Run key, Startup folder shortcut or a logon task. |
+| ⋯ → Settings | Caps Lock combination, appearance, administrator preference and diagnostics. |
+| ⋯ → Import / Export Settings | Copy selected settings or preview and apply settings from a line of text. |
+| ⋯ → Exit | Quit. Closing the window only hides it. |
 
 The config file is `%APPDATA%\rasklad\config.json`.
 
@@ -71,7 +74,8 @@ The config file is `%APPDATA%\rasklad\config.json`.
 Export copies only the fields you tick. Select **Compact code** for a short line
 to share in a message. Import recognizes either format when you paste it and
 shows current and incoming values. Nothing changes until you apply the selected
-settings. Missing and unchecked fields stay as they are.
+settings. Missing and unchecked fields stay as they are. Appearance and startup
+administrator preferences are not transferred.
 
 Autostart and Start minimized are unchecked by default on import. Import asks
 for explicit confirmation of Windows autostart changes. Windows may prompt for
@@ -95,24 +99,14 @@ Requires stable Rust with the `x86_64-pc-windows-msvc` toolchain
 
 ## How it works
 
-- A `WH_KEYBOARD_LL` hook on a dedicated thread watches key presses and eats
-  the trigger.
-- The layout is switched with `WM_INPUTLANGCHANGEREQUEST` sent to the
-  foreground window. When that window runs elevated the message is blocked, and
-  `Win+Space` is injected instead.
-- Modifier state is read from `GetAsyncKeyState` on every event. Nothing is
-  accumulated, so a missed key release cannot leave the hotkey stuck.
-- Autostart entries are read back at startup, which is how a stale registry
-  value or shortcut gets noticed.
-
-## Known limitations
-
-- The hotkey does not fire while the rasklad window itself is focused. Windows
-  does not deliver those keystrokes to the hook. Recording a hotkey is not
-  affected, because it reads the key state directly.
-- Switching the layout of an elevated foreground window needs rasklad to run as
-  administrator. The settings window detects this and offers a restart with
-  elevation.
+- A keyboard hook on a dedicated thread matches the configured hotkey and
+  handles its press and release. It works with Rasklad's own window focused.
+- A separate worker asks the foreground window to switch layouts using
+  `WM_INPUTLANGCHANGEREQUEST`. If that does not work, it tries `Win+Space`.
+- **⋯ → Settings → Copy diagnostics** shows how many trigger presses were seen
+  and how many switch requests were queued. These are counts, not typed text.
+- An elevated foreground app can require Rasklad to run at the same privilege
+  level. Change **Administrator on launch** in Settings if needed.
 
 ## Contributing
 

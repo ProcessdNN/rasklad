@@ -7,6 +7,10 @@ on:
         description: Stable version from Cargo.toml, without the v prefix
         required: true
         type: string
+      tag:
+        description: Optional tag name (defaults to v followed by the version)
+        required: false
+        type: string
       notes:
         description: Release notes (Markdown)
         required: true
@@ -26,6 +30,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.validate.outputs.version }}
+      tag: ${{ steps.validate.outputs.tag }}
       exe_sha: ${{ steps.package.outputs.exe_sha }}
       zip_sha: ${{ steps.package.outputs.zip_sha }}
     env:
@@ -38,6 +43,7 @@ jobs:
         shell: pwsh
         env:
           RELEASE_NOTES: ${{ inputs.notes }}
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           if ($env:GITHUB_REF -cne 'refs/heads/main') {
             throw 'Select the main branch to run this workflow.'
@@ -48,11 +54,21 @@ jobs:
           if ($env:RELEASE_VERSION -cnotmatch '\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z') {
             throw 'Enter a stable version such as 0.6.4, without the v prefix.'
           }
+          $tag = $env:REQUESTED_TAG
+          if ([string]::IsNullOrEmpty($tag)) { $tag = "v$env:RELEASE_VERSION" }
+          if ($tag -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z' -or
+              $tag.Contains('..') -or $tag.EndsWith('.') -or
+              $tag.EndsWith('.lock', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Use 1 to 128 ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit and avoid consecutive dots, a final dot or a .lock suffix.'
+          }
+          git check-ref-format "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw 'The tag is not a valid Git ref.' }
           if ([string]::IsNullOrWhiteSpace($env:RELEASE_NOTES) -or
               [Text.Encoding]::UTF8.GetByteCount($env:RELEASE_NOTES) -gt 16384) {
             throw 'Provide release notes of at most 16 KiB.'
           }
           "version=$env:RELEASE_VERSION" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - uses: actions/checkout@v7
         with:
@@ -131,7 +147,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: release-${{ needs.build.outputs.version }}
+      group: release-${{ needs.build.outputs.tag }}
       cancel-in-progress: false
 
     steps:
@@ -154,13 +170,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RELEASE_NOTES: ${{ inputs.notes }}
           EXE_SHA: ${{ needs.build.outputs.exe_sha }}
           ZIP_SHA: ${{ needs.build.outputs.zip_sha }}
         run: |
-          tag="v$VERSION"
+          tag="$RELEASE_TAG"
           ref="refs/tags/$tag"
           repo="repos/$GITHUB_REPOSITORY"
+          zip_name="rasklad-v$VERSION-windows-x64.zip"
           require_main_tip() {
             local tip
             tip=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
@@ -186,7 +204,7 @@ jobs:
             'select(.draft and .tag_name == $tag and .target_commitish == $sha) | .id | numbers' <<< "$draft")
           endpoint="$repo/releases/$id"
 
-          for asset in dist/rasklad.exe "dist/rasklad-$tag-windows-x64.zip"; do
+          for asset in dist/rasklad.exe "dist/$zip_name"; do
             name=${asset##*/}
             digest="sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)"
             size=$(wc -c < "$asset")
@@ -200,11 +218,12 @@ jobs:
           done
 
           if ! gh api "$endpoint" | jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" \
-            --arg notes "$RELEASE_NOTES" --arg exe "sha256:$EXE_SHA" --arg zip "sha256:$ZIP_SHA" \
+            --arg notes "$RELEASE_NOTES" --arg exe "sha256:$EXE_SHA" \
+            --arg zip "sha256:$ZIP_SHA" --arg zip_name "$zip_name" \
             '.draft and .tag_name == $tag and .target_commitish == $sha and .body == $notes
              and (.assets | length == 2 and all(.[]; .state == "uploaded")
                   and any(.[]; .name == "rasklad.exe" and .digest == $exe)
-                  and any(.[]; .name == ("rasklad-" + $tag + "-windows-x64.zip") and .digest == $zip))' \
+                  and any(.[]; .name == $zip_name and .digest == $zip))' \
             >/dev/null; then
             echo "Draft $tag changed or its assets could not be verified." >&2
             exit 1

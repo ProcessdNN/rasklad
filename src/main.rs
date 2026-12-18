@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+#[cfg(any(windows, test))]
+mod caption;
 mod config;
 #[cfg(windows)]
 mod diag;
+#[cfg(any(windows, test))]
+mod hook_policy;
 mod hotkey;
 mod settings_transfer;
 mod shared;
+mod startup;
 mod vk;
 
 #[cfg(windows)]
@@ -16,11 +21,16 @@ mod hook;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
-mod switcher;
+mod raw_keyboard;
 #[cfg(windows)]
+mod switcher;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod theme;
 #[cfg(windows)]
 mod ui;
+#[cfg(any(windows, test))]
+mod windows_version;
 #[cfg(windows)]
 mod winshow;
 #[cfg(windows)]
@@ -96,13 +106,15 @@ fn reset_settings() -> bool {
 /// tested without starting the app.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Launch {
+    /// Only a plain or explicitly interactive launch can offer approval.
+    origin: Option<startup::Origin>,
     /// `--minimized`: stay in the tray, used by the autostart entry.
     minimized: bool,
     /// `--debug`: write the diagnostic log for this run.
     debug: bool,
     /// `--elevated`: started by the "relaunch as admin" link, wait for the
     /// previous instance to release the mutex.
-    wait_primary: bool,
+    handoff: Option<Result<Handoff, ()>>,
     /// Internal helper switches are all-or-nothing. Reject a malformed
     /// request rather than falling through to startup or reset.
     task_request: Option<Result<TaskRequest, ()>>,
@@ -112,6 +124,44 @@ struct Launch {
     help: bool,
     /// `--reset`: wipe the settings before starting.
     reset: bool,
+}
+
+impl Launch {
+    fn admin_origin(&self, elevated: bool, visible: impl FnOnce() -> bool) -> startup::Origin {
+        self.origin
+            .filter(|_| !elevated && visible())
+            .unwrap_or(startup::Origin::Other)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Handoff {
+    requester: u32,
+    cookie: u128,
+}
+
+impl Handoff {
+    fn parse(args: &[String]) -> Option<Result<Self, ()>> {
+        if !args.iter().skip(1).any(|s| s == "--elevated") {
+            return None;
+        }
+        let parse = || {
+            let [_, flag, pid, cookie] = args else {
+                return None;
+            };
+            if flag != "--elevated"
+                || cookie.len() != 32
+                || !cookie.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            Some(Self {
+                requester: pid.parse::<u32>().ok().filter(|&n| n != 0)?,
+                cookie: u128::from_str_radix(cookie, 16).ok()?,
+            })
+        };
+        Some(parse().ok_or(()))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -167,9 +217,14 @@ where
     let args: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     Launch {
+        origin: match args.as_slice() {
+            [_] => Some(startup::Origin::Bare),
+            [_, flag] if flag == "--interactive" => Some(startup::Origin::Interactive),
+            _ => None,
+        },
         minimized: has("--minimized"),
         debug: has("--debug"),
-        wait_primary: has("--elevated"),
+        handoff: Handoff::parse(&args),
         task_request: TaskRequest::parse(&args),
         version: has("--version") || has("-V"),
         help: has("--help") || has("-h"),
@@ -184,13 +239,14 @@ const USAGE: &str = concat!(
      \n\
      Usage: rasklad [options]\n\
      \n\
+     \x20 --interactive        open settings using the manual launch preference\n\
      \x20 --minimized          start in the tray without opening the window\n\
      \x20 --debug              write the diagnostic log for this run\n\
      \x20 --version            print the version and exit\n\
      \x20 --help               print this text and exit\n\
      \x20 --reset              wipe the settings and start fresh\n\
      \n\
-     Without arguments the settings window opens. Autostart passes --minimized.\n"
+     Without arguments the settings window opens.\n"
 );
 
 /// Write to the console this process was started from.
@@ -265,6 +321,23 @@ fn print_out(text: &str) {
 }
 
 #[cfg(windows)]
+fn startup_failure(message: &str, show_dialog: bool) {
+    diag::log(message);
+    if show_dialog {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(message),
+                w!("Rasklad"),
+                MB_ICONERROR | MB_OK,
+            )
+        };
+    }
+}
+
+#[cfg(windows)]
 fn main() {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::channel;
@@ -274,7 +347,16 @@ fn main() {
     // Autostart registers us with --minimized: stay in the tray.
     // A manual launch opens the settings window instead.
     let minimized = launch.minimized;
-    let wait_primary = launch.wait_primary;
+    let wait_primary = match launch.handoff {
+        None => false,
+        Some(Ok(handoff)) => {
+            if let Err(code) = elevation::confirm_handoff(handoff) {
+                std::process::exit(code as i32);
+            }
+            true
+        }
+        Some(Err(())) => std::process::exit(1),
+    };
     let debug = launch.debug;
 
     // Dispatch before logging or any GUI/config startup. The elevated
@@ -312,6 +394,12 @@ fn main() {
         instance::acquire()
     } {
         instance::Instance::Secondary => {
+            if wait_primary {
+                startup_failure(
+                    "Could not take over the running instance. Quit Rasklad in the tray before retrying.",
+                    true,
+                );
+            }
             diag::log("another instance is running");
             return;
         }
@@ -321,6 +409,17 @@ fn main() {
     };
 
     let config = config::load();
+    let elevated = elevation::is_elevated();
+    let origin = launch.admin_origin(elevated, startup::visible_desktop);
+    let mut startup_action = config.startup_admin.action(origin, || {
+        config::verify_autostart(config.autostart, config.start_minimized).is_ok()
+    });
+    if startup_action == startup::Action::RequestApproval {
+        match elevation::relaunch_elevated() {
+            Ok(()) => return,
+            Err(error) => startup_action = startup::Action::ApprovalFailed(error),
+        }
+    }
     diag::log(&format!(
         "config: caps={} autostart={} minimized={} enabled={}",
         config.caps_combo.title(),
@@ -332,7 +431,7 @@ fn main() {
     diag::log(&format!(
         "start: {} elevated={} minimized={}",
         env!("CARGO_PKG_VERSION"),
-        elevation::is_elevated(),
+        elevated,
         minimized
     ));
 
@@ -352,22 +451,28 @@ fn main() {
     if let Ok(tid) = tid_rx.recv() {
         shared.worker_tid.store(tid, Ordering::SeqCst);
     } else {
-        // Worker failed to start (hook/tray init error) — nothing to run.
-        eprintln!("rasklad: failed to initialize hook/tray");
+        startup_failure(
+            "Could not start the keyboard hook or tray icon.",
+            wait_primary,
+        );
         std::process::exit(1);
     }
 
-    ui::run(
+    let ui_result = ui::run(
         shared.clone(),
         cmd_tx.clone(),
         worker,
         show_event,
         !minimized,
+        startup_action,
     );
 
     // eframe returned: make sure the worker loop is torn down too.
     let _ = cmd_tx.send(worker::WorkerCmd::Shutdown);
     worker::notify(&shared);
+    if let Err(error) = ui_result {
+        startup_failure(&format!("Could not open Rasklad: {error}"), wait_primary);
+    }
 }
 
 #[cfg(not(windows))]
@@ -380,6 +485,44 @@ mod tests {
     use super::parse_launch;
 
     #[test]
+    fn only_visible_bare_and_explicit_manual_commands_offer_admin() {
+        let manual = parse_launch(["rasklad.exe"]);
+        use crate::startup::Origin;
+        let interactive = parse_launch(["rasklad.exe", "--interactive"]);
+        for (launch, expected) in [(manual, Origin::Bare), (interactive, Origin::Interactive)] {
+            assert_eq!(launch.admin_origin(false, || true), expected);
+            assert_eq!(launch.admin_origin(false, || false), Origin::Other);
+            assert_eq!(launch.admin_origin(true, || unreachable!()), Origin::Other);
+        }
+        for switches in [
+            "--autostart",
+            "--autostart --minimized",
+            "--interactive --autostart",
+            "--interactive --minimized",
+            "--minimized",
+            "--elevated",
+            "--reset",
+            "--debug",
+            "--help",
+            "--version",
+            "--unexpected",
+            "--apply-autostart none",
+        ] {
+            let launch =
+                parse_launch(std::iter::once("rasklad.exe").chain(switches.split_whitespace()));
+            assert_eq!(
+                launch.admin_origin(false, || unreachable!()),
+                Origin::Other,
+                "{switches}"
+            );
+        }
+        let visible = parse_launch(["rasklad.exe", "--autostart"]);
+        assert!(!visible.minimized);
+        let minimized = parse_launch(["rasklad.exe", "--autostart", "--minimized"]);
+        assert!(minimized.minimized);
+    }
+
+    #[test]
     fn parses_the_autostart_switches() {
         let launch = parse_launch(["rasklad.exe", "--minimized"]);
         assert!(launch.minimized);
@@ -388,11 +531,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_debug_and_elevated() {
-        let launch = parse_launch(["rasklad.exe", "--debug", "--elevated"]);
-        assert!(launch.debug);
-        assert!(launch.wait_primary);
-        assert!(!launch.minimized);
+    fn handoff_requires_an_exact_requester_and_cookie() {
+        let cookie = "0123456789abcdef0123456789abcdef";
+        let valid = parse_launch(["app", "--elevated", "42", cookie]);
+        assert_eq!(
+            valid.handoff,
+            Some(Ok(super::Handoff {
+                requester: 42,
+                cookie: u128::from_str_radix(cookie, 16).unwrap()
+            }))
+        );
+        for flags in [
+            "--elevated",
+            "--reset --elevated",
+            "--debug --elevated",
+            "--elevated 0 0123456789abcdef0123456789abcdef",
+            "--elevated 42 not-a-cookie",
+            "--elevated 42 0123456789abcdef0123456789abcdef --reset",
+        ] {
+            let launch = parse_launch(std::iter::once("app").chain(flags.split_whitespace()));
+            assert_eq!(launch.handoff, Some(Err(())), "{flags}");
+        }
+        assert!(parse_launch(["app", "--debug"]).debug);
     }
 
     #[test]

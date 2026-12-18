@@ -16,8 +16,10 @@ decide most cases:
 - **Where it fails.** "Everywhere", "only in some applications" and "only
   while the rasklad window is focused" are three different problems.
 
-If you can reproduce the problem on demand, attach a debug log. The template
-has the command.
+For hotkey issues, open **⋯ → Settings → Copy diagnostics**. Include the
+Windows build and the hotkey counter line. A queued switch is a request,
+so also say whether the language changed and whether Caps Lock toggled.
+Remove personal paths before sharing diagnostics or a debug log.
 
 ## What to expect
 

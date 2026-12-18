@@ -1,6 +1,16 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::hotkey::Hotkey;
+use crate::startup::AdminPreference;
+
+// Both sides of a UAC relaunch use the profile compiled into the executable.
+// The preview launcher does not need to redirect the Windows profile.
+#[cfg(any(windows, test))]
+pub(crate) const PROFILE_DIR: &str = if cfg!(feature = "preview-profile") {
+    "rasklad-preview"
+} else {
+    "rasklad"
+};
 
 /// How rasklad registers itself to start at Windows logon. At most one
 /// mechanism is active at a time.
@@ -220,6 +230,112 @@ impl AutostartState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct AccentColor(pub [u8; 3]);
+
+impl AccentColor {
+    pub(crate) const BLUE: Self = Self([0, 120, 212]);
+
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix('#').unwrap_or(text);
+        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u32::from_str_radix(digits, 16).ok()?;
+        let [_, r, g, b] = value.to_be_bytes();
+        Some(Self([r, g, b]))
+    }
+
+    pub(crate) fn hex(self) -> String {
+        let [r, g, b] = self.0;
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Accent {
+    Blue,
+    Teal,
+    Violet,
+    Amber,
+    Custom,
+    #[default]
+    #[serde(other)]
+    System,
+}
+
+impl Accent {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::System,
+        Self::Blue,
+        Self::Teal,
+        Self::Violet,
+        Self::Amber,
+        Self::Custom,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Blue => "Blue",
+            Self::Teal => "Teal",
+            Self::Violet => "Violet",
+            Self::Amber => "Amber",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Surface {
+    Light,
+    Dark,
+    Midnight,
+    Custom,
+    #[default]
+    #[serde(other)]
+    System,
+}
+
+impl Surface {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::System,
+        Self::Dark,
+        Self::Light,
+        Self::Midnight,
+        Self::Custom,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Midnight => "Midnight",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct TitleBar {
+    pub(crate) keep_system: bool,
+    pub(crate) amount: u8,
+}
+
+impl Default for TitleBar {
+    fn default() -> Self {
+        Self {
+            keep_system: false,
+            amount: 67,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// Master on/off switch for the layout-switch hotkey.
@@ -236,6 +352,19 @@ pub struct Config {
     /// Start into the tray when launched by autostart.
     #[serde(default = "default_true")]
     pub start_minimized: bool,
+    #[serde(default)]
+    pub(crate) startup_admin: AdminPreference,
+    #[serde(default)]
+    pub(crate) accent: Accent,
+    #[serde(default)]
+    pub(crate) surface: Surface,
+    #[serde(default)]
+    pub(crate) title_bar: TitleBar,
+    /// Keep the last custom color when the user switches to a preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) custom_accent: Option<AccentColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) custom_surface: Option<AccentColor>,
 }
 
 fn default_true() -> bool {
@@ -250,6 +379,12 @@ impl Default for Config {
             autostart: AutostartMethod::None,
             caps_combo: CapsCombo::default(),
             start_minimized: true,
+            startup_admin: AdminPreference::default(),
+            accent: Accent::default(),
+            surface: Surface::default(),
+            title_bar: TitleBar::default(),
+            custom_accent: None,
+            custom_surface: None,
         }
     }
 }
@@ -289,7 +424,7 @@ mod imp {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("rasklad").join("config.json")
+        base.join(super::PROFILE_DIR).join("config.json")
     }
 
     pub fn load() -> Config {
@@ -445,19 +580,20 @@ mod imp {
     }
 
     fn launch_command(exe: &std::path::Path, start_minimized: bool) -> String {
-        if start_minimized {
-            format!("\"{}\" --minimized", exe.display())
-        } else {
-            format!("\"{}\"", exe.display())
-        }
+        format!(
+            "\"{}\" {}",
+            exe.display(),
+            launch_arguments(start_minimized)
+        )
     }
 
-    /// The same thing as a bare argument list for a shortcut.
+    /// The same thing as a bare argument list for a shortcut. Keep logon
+    /// starts distinct even when they are configured to open the window.
     fn launch_arguments(start_minimized: bool) -> &'static str {
         if start_minimized {
-            "--minimized"
+            "--autostart --minimized"
         } else {
-            ""
+            "--autostart"
         }
     }
 
@@ -902,7 +1038,7 @@ mod imp {
             assert!(joined.contains("/RL HIGHEST"), "{joined}");
             assert!(joined.contains("/SC ONLOGON"), "{joined}");
             assert!(
-                joined.contains(&format!("\"{EXE}\" --minimized")),
+                joined.contains(&format!("\"{EXE}\" --autostart --minimized")),
                 "{joined}"
             );
         }
@@ -919,8 +1055,8 @@ mod imp {
         fn start_minimized_controls_the_argument() {
             let joined = task_args(std::path::Path::new(EXE), false, false).join(" ");
             assert!(!joined.contains("--minimized"), "{joined}");
-            assert_eq!(launch_arguments(false), "");
-            assert_eq!(launch_arguments(true), "--minimized");
+            assert_eq!(launch_arguments(false), "--autostart");
+            assert_eq!(launch_arguments(true), "--autostart --minimized");
         }
     }
 }
@@ -931,6 +1067,122 @@ pub use imp::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_colors_are_opaque_and_parse_exactly_six_digits() {
+        for text in ["#0078d4", "0078D4", "#0078D4"] {
+            assert_eq!(AccentColor::from_hex(text), Some(AccentColor::BLUE));
+        }
+        assert_eq!(AccentColor::BLUE.hex(), "#0078D4");
+        for text in ["#FFF", "000000ff", "00 0000", "+00000", "#00000é", "12345/"] {
+            assert_eq!(AccentColor::from_hex(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn surface_follows_windows_until_overridden_and_stays_local() {
+        for (input, expected) in [
+            ("{}", Surface::System),
+            (r#"{"surface":"future_mode"}"#, Surface::System),
+            (r#"{"surface":"dark"}"#, Surface::Dark),
+            (r#"{"surface":"light"}"#, Surface::Light),
+        ] {
+            let cfg: Config = serde_json::from_str(input).unwrap();
+            assert_eq!(cfg.surface, expected);
+            assert_eq!(cfg.custom_surface, None);
+        }
+        let transfer = crate::settings_transfer::decode(r#"rasklad:1:{"enabled":false}"#).unwrap();
+        for surface in Surface::ALL {
+            for accent in Accent::ALL {
+                let cfg = Config {
+                    surface,
+                    accent,
+                    custom_surface: Some(AccentColor([17, 29, 46])),
+                    custom_accent: Some(AccentColor::BLUE),
+                    ..Config::default()
+                };
+                let saved = serde_json::to_string(&cfg).unwrap();
+                assert_eq!(serde_json::from_str::<Config>(&saved).unwrap(), cfg);
+                let imported = transfer.apply(&cfg);
+                assert_eq!(imported.surface, surface);
+                assert_eq!(imported.custom_surface, cfg.custom_surface);
+                assert_eq!(imported.custom_accent, cfg.custom_accent);
+            }
+        }
+        assert!(crate::settings_transfer::decode(r#"rasklad:1:{"surface":"light"}"#).is_err());
+        for rgb in ["[256,0,0]", "[1,2]", "[1,2,3,4]", r##""#ffffff""##] {
+            let input = format!(r#"{{"custom_surface":{rgb}}}"#);
+            assert!(serde_json::from_str::<Config>(&input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn switching_away_from_custom_keeps_its_color_in_the_config() {
+        let mut cfg = Config {
+            accent: Accent::Custom,
+            custom_accent: Some(AccentColor([17, 185, 36])),
+            ..Config::default()
+        };
+        for preset in [Accent::Custom, Accent::Teal, Accent::System] {
+            cfg.accent = preset;
+            let saved = serde_json::to_string(&cfg).unwrap();
+            let restored = serde_json::from_str::<Config>(&saved).unwrap();
+            assert_eq!(restored, cfg);
+            assert_eq!(restored.custom_accent, Some(AccentColor([17, 185, 36])));
+        }
+    }
+
+    #[test]
+    fn the_preview_profile_is_separate_from_the_installed_app() {
+        #[cfg(feature = "preview-profile")]
+        assert_eq!(PROFILE_DIR, "rasklad-preview");
+        #[cfg(not(feature = "preview-profile"))]
+        assert_eq!(PROFILE_DIR, "rasklad");
+    }
+
+    #[test]
+    fn older_settings_keep_the_system_accent_and_ask_on_visible_launches() {
+        let cfg: Config = serde_json::from_str(r#"{"enabled":false,"autostart":true}"#).unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.autostart, AutostartMethod::RegistryRun);
+        assert_eq!(cfg.accent, Accent::System);
+        assert_eq!(cfg.startup_admin, AdminPreference::Ask);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"enabled":false,"accent":"new_color","startup_admin":"new_choice"}"#,
+        )
+        .unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.accent, Accent::System);
+        assert_eq!(cfg.startup_admin, AdminPreference::Ask);
+    }
+
+    #[test]
+    fn local_preferences_round_trip_and_are_not_part_of_settings_transfer() {
+        for accent in Accent::ALL {
+            for startup_admin in AdminPreference::ALL {
+                let cfg = Config {
+                    accent,
+                    startup_admin,
+                    ..Config::default()
+                };
+                let saved = serde_json::to_string(&cfg).unwrap();
+                assert_eq!(serde_json::from_str::<Config>(&saved).unwrap(), cfg);
+                let transfer =
+                    crate::settings_transfer::decode(r#"rasklad:1:{"enabled":false}"#).unwrap();
+                let changed = transfer.apply(&cfg);
+                assert!(!changed.enabled);
+                assert_eq!(changed.accent, accent);
+                assert_eq!(changed.startup_admin, startup_admin);
+            }
+        }
+        for input in [
+            r#"rasklad:1:{"enabled":false,"accent":"blue"}"#,
+            r#"rasklad:1:{"enabled":false,"startup_admin":"administrator"}"#,
+        ] {
+            assert!(crate::settings_transfer::decode(input).is_err());
+        }
+    }
 
     #[test]
     fn a_missing_file_reads_as_the_defaults() {
@@ -966,6 +1218,68 @@ mod tests {
         assert_eq!(cfg.hotkey, Hotkey::default());
         assert_eq!(cfg.autostart, AutostartMethod::None);
         assert!(cfg.start_minimized);
+    }
+
+    #[test]
+    fn fresh_and_reset_settings_use_system_colors_and_a_67_percent_title_tint() {
+        let defaults = Config::default();
+        assert_eq!(defaults.accent, Accent::System);
+        assert_eq!(defaults.surface, Surface::System);
+        assert!(defaults.custom_accent.is_none());
+        assert!(defaults.custom_surface.is_none());
+        assert_eq!(
+            defaults.title_bar,
+            TitleBar {
+                keep_system: false,
+                amount: 67
+            }
+        );
+
+        let old: Config = serde_json::from_str(r#"{"hotkey":{"vk":20}}"#).unwrap();
+        assert_eq!(old.accent, defaults.accent);
+        assert_eq!(old.surface, defaults.surface);
+        assert_eq!(old.title_bar, defaults.title_bar);
+    }
+
+    #[test]
+    fn title_defaults_fill_only_missing_fields() {
+        let chosen: Config = serde_json::from_str(
+            r#"{"accent":"teal","surface":"dark","title_bar":{"keep_system":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(chosen.accent, Accent::Teal);
+        assert_eq!(chosen.surface, Surface::Dark);
+        assert_eq!(
+            chosen.title_bar,
+            TitleBar {
+                keep_system: true,
+                amount: 67
+            }
+        );
+
+        let amount_only: Config = serde_json::from_str(r#"{"title_bar":{"amount":23}}"#).unwrap();
+        assert_eq!(
+            amount_only.title_bar,
+            TitleBar {
+                keep_system: false,
+                amount: 23
+            }
+        );
+
+        let previous_preview: Config =
+            serde_json::from_str(r#"{"title_bar":{"keep_system":true,"amount":100}}"#).unwrap();
+        assert_eq!(
+            previous_preview.title_bar,
+            TitleBar {
+                keep_system: true,
+                amount: 100
+            }
+        );
+        let saved = serde_json::to_string(&previous_preview).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Config>(&saved).unwrap(),
+            previous_preview
+        );
     }
 
     #[test]

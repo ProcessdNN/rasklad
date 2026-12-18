@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use crate::config::Config;
 use crate::hotkey::Hotkey;
 
 /// Result of a hotkey-capture session in the keyboard hook.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureResult {
     Captured(Hotkey),
     Cancelled,
@@ -14,15 +14,91 @@ pub enum CaptureResult {
     Rejected(&'static str),
 }
 
+/// The UI owns session changes. A delayed result can only update the
+/// session it came from. The hook reads the active ID without taking a lock.
+#[derive(Default)]
+pub struct Recording {
+    active: AtomicU32,
+    slot: Mutex<(u32, Option<CaptureResult>)>,
+}
+
+impl Recording {
+    const CANCELLED: u32 = 1 << 31;
+
+    pub fn begin(&self) {
+        let mut slot = self.slot.lock().unwrap();
+        slot.0 = ((slot.0 + 1) & !Self::CANCELLED).max(1);
+        slot.1 = None;
+        self.active.store(slot.0, Ordering::Release);
+    }
+
+    pub fn stop(&self) {
+        let mut slot = self.slot.lock().unwrap();
+        self.active.store(0, Ordering::Release);
+        slot.1 = None;
+    }
+
+    pub fn session(&self) -> u32 {
+        let active = self.active.load(Ordering::Acquire);
+        if active & Self::CANCELLED == 0 {
+            active
+        } else {
+            0
+        }
+    }
+
+    /// Escape and queue failure can end capture without a blocking lock.
+    /// Keep a cancellation marker for the UI, and never cancel a new session.
+    #[cfg(any(windows, test))]
+    pub fn cancel(&self, session: u32) {
+        if session != 0 {
+            let _ = self.active.compare_exchange(
+                session,
+                session | Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    pub fn deliver(&self, session: u32, result: CaptureResult) {
+        let mut slot = self.slot.lock().unwrap();
+        if session == 0 {
+            return;
+        }
+        let accepted = if matches!(result, CaptureResult::Rejected(_)) {
+            session == self.session()
+        } else {
+            self.active
+                .compare_exchange(session, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        if accepted {
+            slot.1 = Some(result);
+        }
+    }
+
+    pub fn take(&self) -> Option<CaptureResult> {
+        let mut slot = self.slot.lock().unwrap();
+        let state = self.active.load(Ordering::Acquire);
+        if state & Self::CANCELLED != 0 {
+            self.active.store(0, Ordering::Release);
+            slot.1 = None;
+            Some(CaptureResult::Cancelled)
+        } else {
+            slot.1.take()
+        }
+    }
+}
+
 /// State shared between the worker thread (hook + tray) and the egui thread.
 pub struct Shared {
     pub config: Mutex<Config>,
     #[cfg(any(windows, test))]
+    pub binding: crate::hook_policy::ActiveBinding,
+    #[cfg(any(windows, test))]
     config_write: Mutex<()>,
-    /// When true, the hook captures the next key instead of switching layout.
-    pub capturing: AtomicBool,
-    /// Set by the hook once the user pressed a key while capturing.
-    pub capture: Mutex<Option<CaptureResult>>,
+    pub recording: Recording,
     /// Worker thread id, used for PostThreadMessage wakeups.
     pub worker_tid: AtomicU32,
     /// One-off note about the autostart entry (stale path repaired at
@@ -44,11 +120,12 @@ pub struct Shared {
 impl Shared {
     pub fn new(config: Config) -> Self {
         Self {
+            #[cfg(any(windows, test))]
+            binding: crate::hook_policy::ActiveBinding::new(&config),
             config: Mutex::new(config),
             #[cfg(any(windows, test))]
             config_write: Mutex::new(()),
-            capturing: AtomicBool::new(false),
-            capture: Mutex::new(None),
+            recording: Recording::default(),
             worker_tid: AtomicU32::new(0),
             autostart_note: Mutex::new(None),
             autostart_pending: AtomicBool::new(false),
@@ -77,7 +154,9 @@ impl Shared {
         let next = update(&current);
         if next != current {
             save(&next)?;
-            *self.config.lock().unwrap() = next;
+            let mut cfg = self.config.lock().unwrap();
+            self.binding.update(&next);
+            *cfg = next;
         }
         Ok(())
     }
