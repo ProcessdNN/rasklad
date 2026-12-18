@@ -43,14 +43,18 @@ everything the user types, so the bar here is higher than in a normal app.
 
 ## Publishing
 
-On GitHub, run **Actions → release → Run workflow** on `main`. Enter the
-version from `Cargo.toml` and the release notes. Leave `tag` blank for the
-default (for example, `v0.6.4`), or enter a custom tag such as `test-0.6.4`.
-The zip filename still uses the Cargo version.
+Raise the package version in `Cargo.toml`, update `Cargo.lock` and push to
+`main`. CI tests the Windows build, then publishes the exe and zip under a
+new tag such as `v0.6.5`. Changes that keep the same version do not publish.
 
-Keep `dry_run` on to test and package without publishing. Turn it off to
-let the workflow create the tag and release after verifying both assets.
-Do not create the tag or release by hand first.
+To use another tag, end the final commit message in the push with a blank
+line and a trailer such as `Release-Tag: preview-0.6.5`. This changes only
+the tag. The zip filename always uses the Cargo version.
+
+For custom release notes or a dry run, open **Actions → release → Run
+workflow** on `main`. Enter the current version and notes. Leave `dry_run`
+on to build without publishing. To publish manually, turn it off and use
+a tag that does not exist. CI never replaces an existing tag or release.
 
 ## Commit messages
 

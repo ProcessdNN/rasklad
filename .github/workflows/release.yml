@@ -1,6 +1,11 @@
 name: release
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
       version:
@@ -23,53 +28,41 @@ on:
 permissions: {}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      notes_json: ${{ steps.plan.outputs.notes_json }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        name: Check release version
+        run: python3 -I .github/release_plan.py
+
   build:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.validate.outputs.version }}
-      tag: ${{ steps.validate.outputs.tag }}
       exe_sha: ${{ steps.package.outputs.exe_sha }}
       zip_sha: ${{ steps.package.outputs.zip_sha }}
     env:
       TARGET: x86_64-pc-windows-msvc
-      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
 
     steps:
-      - name: Validate release inputs
-        id: validate
-        shell: pwsh
-        env:
-          RELEASE_NOTES: ${{ inputs.notes }}
-          REQUESTED_TAG: ${{ inputs.tag }}
-        run: |
-          if ($env:GITHUB_REF -cne 'refs/heads/main') {
-            throw 'Select the main branch to run this workflow.'
-          }
-          if ($env:RUNNER_ARCH -cne 'X64') {
-            throw 'This workflow requires a Windows x64 runner.'
-          }
-          if ($env:RELEASE_VERSION -cnotmatch '\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z') {
-            throw 'Enter a stable version such as 0.6.4, without the v prefix.'
-          }
-          $tag = $env:REQUESTED_TAG
-          if ([string]::IsNullOrEmpty($tag)) { $tag = "v$env:RELEASE_VERSION" }
-          if ($tag -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z' -or
-              $tag.Contains('..') -or $tag.EndsWith('.') -or
-              $tag.EndsWith('.lock', [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Use 1 to 128 ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit and avoid consecutive dots, a final dot or a .lock suffix.'
-          }
-          git check-ref-format "refs/tags/$tag"
-          if ($LASTEXITCODE -ne 0) { throw 'The tag is not a valid Git ref.' }
-          if ([string]::IsNullOrWhiteSpace($env:RELEASE_NOTES) -or
-              [Text.Encoding]::UTF8.GetByteCount($env:RELEASE_NOTES) -gt 16384) {
-            throw 'Provide release notes of at most 16 KiB.'
-          }
-          "version=$env:RELEASE_VERSION" >> $env:GITHUB_OUTPUT
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -82,6 +75,7 @@ jobs:
       - name: Check commit and Cargo version
         shell: pwsh
         run: |
+          if ($env:RUNNER_ARCH -cne 'X64') { throw 'This workflow requires a Windows x64 runner.' }
           $headSha = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $headSha -cne $env:GITHUB_SHA) {
             throw 'The checked-out commit does not match the workflow run.'
@@ -137,8 +131,8 @@ jobs:
           retention-days: 7
 
   publish:
-    if: ${{ github.ref == 'refs/heads/main' && !inputs.dry_run }}
-    needs: build
+    needs: [plan, build]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || !inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -147,7 +141,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: release-${{ needs.build.outputs.tag }}
+      group: release-${{ needs.plan.outputs.tag }}
       cancel-in-progress: false
 
     steps:
@@ -159,7 +153,7 @@ jobs:
 
       - name: Verify the build artifacts
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
           EXE_SHA: ${{ needs.build.outputs.exe_sha }}
           ZIP_SHA: ${{ needs.build.outputs.zip_sha }}
         run: |
@@ -169,9 +163,9 @@ jobs:
       - name: Publish the verified draft
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_NOTES: ${{ inputs.notes }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_NOTES: ${{ fromJSON(needs.plan.outputs.notes_json) }}
           EXE_SHA: ${{ needs.build.outputs.exe_sha }}
           ZIP_SHA: ${{ needs.build.outputs.zip_sha }}
         run: |
@@ -183,7 +177,7 @@ jobs:
             local tip
             tip=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
             if [[ "$GITHUB_REF" != refs/heads/main || "$tip" != "$GITHUB_SHA" ]]; then
-              echo 'main changed since dispatch. Run again from the current main.' >&2
+              echo 'main changed during this run. Check the current main before retrying.' >&2
               exit 1
             fi
           }
