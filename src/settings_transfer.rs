@@ -1,0 +1,333 @@
+//! Versioned, portable settings. This module never touches the OS or disk.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::config::{AutostartMethod, CapsCombo, Config};
+use crate::hotkey::Hotkey;
+
+const PREFIX: &str = "rasklad:1:";
+pub(crate) const MAX_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Transfer {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "hotkey")]
+    pub hotkey: Option<Hotkey>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "caps_combo"
+    )]
+    pub caps_combo: Option<CapsCombo>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "autostart",
+        serialize_with = "stable_key"
+    )]
+    pub autostart: Option<AutostartMethod>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub start_minimized: Option<bool>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+// Keep the existing hotkey shape and modifier defaults, but reject unknown
+// keys in the transfer without changing how older local settings are loaded.
+#[derive(Deserialize)]
+#[serde(remote = "Hotkey", deny_unknown_fields)]
+struct WireHotkey {
+    vk: u32,
+    #[serde(default)]
+    ctrl: bool,
+    #[serde(default)]
+    alt: bool,
+    #[serde(default)]
+    shift: bool,
+    #[serde(default)]
+    win: bool,
+}
+
+fn hotkey<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Hotkey>, D::Error> {
+    // A derived struct also accepts a sequence; require the serde object shape.
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Hotkey;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a hotkey object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Hotkey, M::Error> {
+            WireHotkey::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object).map(Some)
+}
+
+fn caps_combo<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CapsCombo>, D::Error> {
+    let kind = String::deserialize(d)?;
+    CapsCombo::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(kind)).map(Some)
+}
+
+fn autostart<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AutostartMethod>, D::Error> {
+    let key = String::deserialize(d)?;
+    AutostartMethod::from_key(&key)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("unknown autostart method"))
+}
+
+fn stable_key<S: Serializer>(method: &Option<AutostartMethod>, s: S) -> Result<S::Ok, S::Error> {
+    method.map(AutostartMethod::key).serialize(s)
+}
+
+/// A Windows change is needed only for a new method or a different launch
+/// argument on a configured entry. A preference while Off only affects config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AutostartUpdate {
+    pub previous: AutostartMethod,
+    pub method: AutostartMethod,
+    pub start_minimized: bool,
+}
+
+impl AutostartUpdate {
+    pub(crate) fn between(current: &Config, next: &Config) -> Option<Self> {
+        (current.autostart != next.autostart
+            || (next.autostart != AutostartMethod::None
+                && current.start_minimized != next.start_minimized))
+            .then_some(Self {
+                previous: current.autostart,
+                method: next.autostart,
+                start_minimized: next.start_minimized,
+            })
+    }
+
+    pub(crate) fn requires_task_removal_first(self) -> bool {
+        self.previous == AutostartMethod::ScheduledTask
+            && matches!(
+                self.method,
+                AutostartMethod::RegistryRun | AutostartMethod::StartupFolder
+            )
+    }
+
+    pub(crate) fn needs_admin(self) -> bool {
+        self.previous.requires_admin() || self.method.requires_admin()
+    }
+}
+
+impl Transfer {
+    pub(crate) fn apply(&self, current: &Config) -> Config {
+        let mut next = current.clone();
+        next.enabled = self.enabled.unwrap_or(current.enabled);
+        next.hotkey = self.hotkey.unwrap_or(current.hotkey);
+        next.caps_combo = self.caps_combo.unwrap_or(current.caps_combo);
+        next.autostart = self.autostart.unwrap_or(current.autostart);
+        next.start_minimized = self.start_minimized.unwrap_or(current.start_minimized);
+        next
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if *self == Self::default() {
+            return Err("Select at least one setting.");
+        }
+        if let Some(hotkey) = self.hotkey {
+            if !(1..=254).contains(&hotkey.vk) || hotkey.validate().is_err() {
+                return Err("Invalid hotkey.");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn decode(input: &str) -> Result<Transfer, &'static str> {
+    if input.len() > MAX_BYTES {
+        return Err("Settings text exceeds 4096 bytes.");
+    }
+    if input.contains(['\r', '\n']) {
+        return Err("Paste a single line of settings.");
+    }
+    let json = input
+        .strip_prefix(PREFIX)
+        .ok_or("Unsupported settings format or version.")?;
+    if !json.trim_start().starts_with('{') {
+        return Err("Expected a JSON settings object.");
+    }
+    let transfer: Transfer = serde_json::from_str(json).map_err(|_| "Invalid settings object.")?;
+    transfer.validate()?;
+    Ok(transfer)
+}
+
+pub(crate) fn encode(data: &Transfer) -> Result<String, &'static str> {
+    data.validate()?;
+    let json = serde_json::to_string(data).map_err(|_| "Could not encode settings.")?;
+    Ok(format!("{PREFIX}{json}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scheduled_task_must_be_removed_before_a_per_user_replacement() {
+        let make = |method| AutostartUpdate {
+            previous: AutostartMethod::ScheduledTask,
+            method,
+            start_minimized: false,
+        };
+        assert!(make(AutostartMethod::RegistryRun).requires_task_removal_first());
+        assert!(make(AutostartMethod::StartupFolder).requires_task_removal_first());
+        assert!(!make(AutostartMethod::None).requires_task_removal_first());
+        assert!(!make(AutostartMethod::ScheduledTask).requires_task_removal_first());
+    }
+
+    #[test]
+    fn round_trips_full_and_partial_settings() {
+        for method in AutostartMethod::ALL
+            .into_iter()
+            .chain([AutostartMethod::None])
+        {
+            let full = Transfer {
+                enabled: Some(false),
+                hotkey: Some(Hotkey {
+                    vk: 65,
+                    ctrl: true,
+                    ..Hotkey::default()
+                }),
+                caps_combo: Some(CapsCombo::Alt),
+                autostart: Some(method),
+                start_minimized: Some(false),
+            };
+            let encoded = encode(&full).unwrap();
+            assert!(encoded.contains(&format!(r#""autostart":"{}""#, method.key())));
+            assert_eq!(decode(&encoded), Ok(full));
+        }
+        let text = r#"rasklad:1:{"enabled":false,"autostart":"none"}"#;
+        let subset = decode(text).unwrap();
+        assert_eq!(encode(&subset).unwrap(), text);
+        let current = Config {
+            autostart: AutostartMethod::RegistryRun,
+            caps_combo: CapsCombo::Shift,
+            ..Config::default()
+        };
+        assert_eq!(
+            subset.apply(&current),
+            Config {
+                enabled: false,
+                autostart: AutostartMethod::None,
+                ..current.clone()
+            }
+        );
+        assert_eq!(Transfer::default().apply(&current), current);
+    }
+
+    #[test]
+    fn rejects_bad_format_and_fields() {
+        for json in [
+            "{}",
+            "[]",
+            "[false]",
+            "null",
+            r#"{"enabled":true}{}"#,
+            r#"{"enabled":null}"#,
+            r#"{"enabled":"false"}"#,
+            r#"{"enabled":true,"enabled":false}"#,
+            r#"{"start_minimized":null}"#,
+            r#"{"start_minimized":0}"#,
+            r#"{"caps_combo":null}"#,
+            r#"{"caps_combo":"alt"}"#,
+            r#"{"caps_combo":false}"#,
+            r#"{"caps_combo":{"Alt":null}}"#,
+            r#"{"autostart":null}"#,
+            r#"{"autostart":false}"#,
+            r#"{"autostart":"ScheduledTask"}"#,
+            r#"{"autostart":"task","path":"anything"}"#,
+            r#"{"hotkey":null}"#,
+            r#"{"hotkey":{}}"#,
+            r#"{"hotkey":{"vk":"20"}}"#,
+            r#"{"hotkey":{"vk":20,"vk":112}}"#,
+            r#"{"hotkey":{"vk":20,"ctrl":true,"ctrl":false}}"#,
+            r#"{"hotkey":{"vk":20,"ctrl":null}}"#,
+            r#"{"hotkey":{"vk":20,"other":true}}"#,
+            r#"{"hotkey":[20,true,false,false,false]}"#,
+        ] {
+            assert!(decode(&format!("{PREFIX}{json}")).is_err(), "{json}");
+        }
+        for text in [
+            r#"rasklad:2:{"enabled":false}"#,
+            r#"rasklad:01:{"enabled":false}"#,
+            r#"{"enabled":false}"#,
+            "rasklad:1:{\n\"enabled\":false}",
+            "rasklad:1:{\"enabled\":false}\r",
+        ] {
+            assert!(decode(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_effective_windows_changes_require_an_entry_update() {
+        let minimized = Transfer {
+            start_minimized: Some(false),
+            ..Transfer::default()
+        };
+        let off = Config::default();
+        let task = Config {
+            autostart: AutostartMethod::ScheduledTask,
+            ..off.clone()
+        };
+
+        assert_eq!(AutostartUpdate::between(&off, &minimized.apply(&off)), None);
+        assert!(AutostartUpdate::between(&task, &minimized.apply(&task))
+            .unwrap()
+            .needs_admin());
+
+        let unchanged = Transfer {
+            autostart: Some(task.autostart),
+            ..Transfer::default()
+        };
+        assert_eq!(
+            AutostartUpdate::between(&task, &unchanged.apply(&task)),
+            None
+        );
+
+        let turn_off = Transfer {
+            autostart: Some(AutostartMethod::None),
+            ..Transfer::default()
+        };
+        assert!(AutostartUpdate::between(&task, &turn_off.apply(&task))
+            .unwrap()
+            .needs_admin());
+        assert_eq!(AutostartUpdate::between(&off, &turn_off.apply(&off)), None);
+    }
+
+    #[test]
+    fn checks_length_in_bytes_and_validates_hotkeys() {
+        let mut text = r#"rasklad:1:{"hotkey":{"vk":20}}"#.to_string();
+        text.push_str(&" ".repeat(MAX_BYTES - text.len()));
+        assert_eq!(decode(&text).unwrap().hotkey, Some(Hotkey::default()));
+        text.push(' ');
+        assert_eq!(decode(&text), Err("Settings text exceeds 4096 bytes."));
+        let multibyte = format!(r#"{PREFIX}{{"unknown":"{}"}}"#, "é".repeat(MAX_BYTES / 2));
+        assert_eq!(decode(&multibyte), Err("Settings text exceeds 4096 bytes."));
+        for vk in [0, 17, 91, 255, 256, u32::MAX] {
+            let text = format!(r#"{PREFIX}{{"hotkey":{{"vk":{vk},"ctrl":true}}}}"#);
+            assert!(decode(&text).is_err(), "{vk}");
+        }
+        assert!(decode(r#"rasklad:1:{"hotkey":{"vk":65}}"#).is_err());
+        for vk in [1, 254] {
+            let text = format!(r#"{PREFIX}{{"hotkey":{{"vk":{vk},"ctrl":true}}}}"#);
+            assert!(decode(&text).is_ok(), "{vk}");
+        }
+        assert!(encode(&Transfer::default()).is_err());
+        assert!(encode(&Transfer {
+            hotkey: Some(Hotkey {
+                vk: 255,
+                ctrl: true,
+                ..Hotkey::default()
+            }),
+            ..Transfer::default()
+        })
+        .is_err());
+    }
+}

@@ -34,12 +34,22 @@ pub mod menu_id {
 
 /// Toggle the master switch from either the GUI checkbox or the tray menu,
 /// then refresh the menu checkmark.
-pub fn set_enabled(shared: &Shared, cmds: &Sender<WorkerCmd>, on: bool) {
-    {
-        let mut cfg = shared.config.lock().unwrap();
-        cfg.enabled = on;
-        let _ = crate::config::save(&cfg);
+pub fn set_enabled(shared: &Shared, cmds: &Sender<WorkerCmd>, on: bool) -> bool {
+    let saved = shared.update_config(|cfg| crate::config::Config {
+        enabled: on,
+        ..cfg.clone()
+    });
+    if let Err(e) = saved.as_ref() {
+        crate::diag::log(&format!("enabled setting could not be saved: {e}"));
     }
+    shared
+        .settings_save_failed
+        .store(saved.is_err(), Ordering::SeqCst);
+    refresh_tray(shared, cmds);
+    saved.is_ok()
+}
+
+pub fn refresh_tray(shared: &Shared, cmds: &Sender<WorkerCmd>) {
     let _ = cmds.send(WorkerCmd::RefreshMenu);
     notify(shared);
 }

@@ -5,6 +5,7 @@ mod config;
 #[cfg(windows)]
 mod diag;
 mod hotkey;
+mod settings_transfer;
 mod shared;
 mod vk;
 
@@ -31,6 +32,7 @@ mod worker;
 /// and would write them back over the reset at the next change.
 ///
 /// Returns false when the user backed out.
+#[cfg(windows)]
 fn reset_settings() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL,
@@ -54,6 +56,7 @@ fn reset_settings() -> bool {
     }
 
     let clear_autostart = match ask("Remove the autostart entry as well?\n\n\
+         Removing a scheduled task may ask for Windows approval.\n\n\
          Yes - remove it.  No - keep it.  Cancel - do not reset anything.")
     {
         IDYES => true,
@@ -68,18 +71,23 @@ fn reset_settings() -> bool {
     }
 
     if clear_autostart {
-        // Deleting a highest-privileges task needs administrator rights, and
-        // this process may not have them yet.
-        if !elevation::is_elevated() && config::task_present() {
-            let ok = elevation::run_elevated_wait("--apply-autostart none");
-            diag::log(&format!("reset: autostart cleared by helper, ok={ok}"));
-        } else {
-            let ok = config::apply_autostart(config::AutostartMethod::None, true).is_ok();
-            diag::log(&format!("reset: autostart cleared, ok={ok}"));
+        // A task can outlive the saved setting. Request the same task-only
+        // helper as the Autostart window; never clear another account's data.
+        let needs_admin = config::task_exists().unwrap_or(true);
+        if let Err(message) =
+            elevation::apply_autostart(config::AutostartMethod::None, true, needs_admin)
+        {
+            diag::log("reset: could not confirm autostart removal");
+            print_out(message);
+            return false;
         }
     }
 
-    config::delete();
+    if let Err(e) = config::delete() {
+        diag::log(&format!("reset: could not delete settings: {e}"));
+        print_out("Could not remove the settings file.");
+        return false;
+    }
     diag::log("reset: settings wiped");
     true
 }
@@ -95,14 +103,60 @@ struct Launch {
     /// `--elevated`: started by the "relaunch as admin" link, wait for the
     /// previous instance to release the mutex.
     wait_primary: bool,
-    /// `--apply-autostart <key>`: one-shot privileged helper.
-    apply_autostart: Option<String>,
+    /// Internal helper switches are all-or-nothing. Reject a malformed
+    /// request rather than falling through to startup or reset.
+    task_request: Option<Result<TaskRequest, ()>>,
     /// `--version`: print the version and exit.
     version: bool,
     /// `--help`: print the usage and exit.
     help: bool,
     /// `--reset`: wipe the settings before starting.
     reset: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TaskRequest {
+    enable: bool,
+    minimized: bool,
+    requester: u32,
+}
+
+impl TaskRequest {
+    fn parse(args: &[String]) -> Option<Result<Self, ()>> {
+        if !args.iter().skip(1).any(|s| {
+            matches!(
+                s.as_str(),
+                "--apply-autostart"
+                    | "--autostart-requester"
+                    | "--autostart-minimized"
+                    | "--autostart-visible"
+            )
+        }) {
+            return None;
+        }
+        let parse = || {
+            let [_, apply, key, pref, requester, pid] = args else {
+                return None;
+            };
+            if apply != "--apply-autostart" || requester != "--autostart-requester" {
+                return None;
+            }
+            Some(Self {
+                enable: match key.as_str() {
+                    "task" => true,
+                    "none" => false,
+                    _ => return None,
+                },
+                minimized: match pref.as_str() {
+                    "--autostart-minimized" => true,
+                    "--autostart-visible" => false,
+                    _ => return None,
+                },
+                requester: pid.parse::<u32>().ok().filter(|&id| id != 0)?,
+            })
+        };
+        Some(parse().ok_or(()))
+    }
 }
 
 fn parse_launch<I, S>(args: I) -> Launch
@@ -112,16 +166,11 @@ where
 {
     let args: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
-    let apply_autostart = args
-        .iter()
-        .position(|a| a == "--apply-autostart")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
     Launch {
         minimized: has("--minimized"),
         debug: has("--debug"),
         wait_primary: has("--elevated"),
-        apply_autostart,
+        task_request: TaskRequest::parse(&args),
         version: has("--version") || has("-V"),
         help: has("--help") || has("-h"),
         reset: has("--reset"),
@@ -150,6 +199,7 @@ const USAGE: &str = concat!(
 /// own and `println!` would go nowhere. Attaching to the parent console makes
 /// `rasklad --version` work from cmd; started from Explorer there is no
 /// parent console, so the text goes into a message box instead.
+#[cfg(windows)]
 fn print_out(text: &str) {
     use std::io::Write as _;
     use windows::Win32::Storage::FileSystem::{
@@ -227,6 +277,17 @@ fn main() {
     let wait_primary = launch.wait_primary;
     let debug = launch.debug;
 
+    // Dispatch before logging or any GUI/config startup. The elevated
+    // helper only accepts task/off for a still-running, same-user caller.
+    if let Some(request) = launch.task_request {
+        let ok = request.is_ok_and(|r| {
+            elevation::is_elevated()
+                && elevation::same_user_as(r.requester)
+                && config::apply_task_change(r.enable, r.minimized).is_ok()
+        });
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
     if launch.help {
         print_out(USAGE);
         return;
@@ -240,19 +301,6 @@ fn main() {
     // A reset is destructive and happens before the window exists, so its
     // trace is worth a log even without --debug.
     diag::init(debug || launch.reset);
-
-    // One-shot privileged helper, started by the Autostart window when the
-    // selected method needs administrator rights. It applies the entry from
-    // the saved config and exits; the running instance is left alone.
-    if let Some(key) = launch.apply_autostart.as_deref() {
-        let method = config::AutostartMethod::from_key(key);
-        let ok = match method {
-            Some(m) => config::apply_autostart(m, config::load().start_minimized).is_ok(),
-            None => false,
-        };
-        diag::log(&format!("helper: apply autostart {method:?} ok={ok}"));
-        std::process::exit(if ok { 0 } else { 1 });
-    }
 
     if launch.reset && !reset_settings() {
         return;
@@ -336,7 +384,7 @@ mod tests {
         let launch = parse_launch(["rasklad.exe", "--minimized"]);
         assert!(launch.minimized);
         assert!(!launch.debug);
-        assert!(launch.apply_autostart.is_none());
+        assert!(launch.task_request.is_none());
     }
 
     #[test]
@@ -365,12 +413,45 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_helper_key() {
-        let launch = parse_launch(["rasklad.exe", "--apply-autostart", "task"]);
-        assert_eq!(launch.apply_autostart.as_deref(), Some("task"));
-        // A missing value must not be mistaken for a method.
-        assert!(parse_launch(["rasklad.exe", "--apply-autostart"])
-            .apply_autostart
-            .is_none());
+    fn only_a_task_change_with_an_explicit_preference_and_requester_is_a_helper() {
+        for (key, enable) in [("none", false), ("task", true)] {
+            for (pref, minimized) in [
+                ("--autostart-minimized", true),
+                ("--autostart-visible", false),
+            ] {
+                let args = [
+                    "rasklad.exe",
+                    "--apply-autostart",
+                    key,
+                    pref,
+                    "--autostart-requester",
+                    "42",
+                ];
+                assert_eq!(
+                    parse_launch(args).task_request,
+                    Some(Ok(super::TaskRequest {
+                        enable,
+                        minimized,
+                        requester: 42
+                    }))
+                );
+            }
+        }
+        for args in [
+            "--apply-autostart",
+            "--apply-autostart none",
+            "--apply-autostart task --autostart-requester 42",
+            "--apply-autostart task --autostart-visible",
+            "--apply-autostart registry --autostart-visible --autostart-requester 42",
+            "--apply-autostart startup --autostart-visible --autostart-requester 42",
+            "--apply-autostart task --autostart-visible --autostart-requester 0",
+            "--apply-autostart task --autostart-visible --autostart-requester bad",
+            "--apply-autostart task --autostart-visible --autostart-requester 42 --autostart-minimized",
+            "--reset --apply-autostart none",
+            "--autostart-requester 42",
+        ] {
+            let launch = parse_launch(std::iter::once("rasklad.exe").chain(args.split_whitespace()));
+            assert_eq!(launch.task_request, Some(Err(())), "{args}");
+        }
     }
 }

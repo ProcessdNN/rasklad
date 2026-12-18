@@ -5,7 +5,7 @@
 #![cfg(windows)]
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,9 +21,14 @@ use crate::assets;
 use crate::config::{self, AutostartMethod, CapsCombo, Config};
 use crate::elevation;
 use crate::hotkey::Hotkey;
+use crate::settings_transfer::{AutostartUpdate, Transfer};
 use crate::shared::{CaptureResult, Shared};
 use crate::winshow;
 use crate::worker::{self, menu_id, WorkerCmd};
+
+mod transfer;
+
+type ImportResult = Result<&'static str, &'static str>;
 
 /// The standard egui toggle switch (as in the egui demo): an animated
 /// pill with a sliding knob.
@@ -61,12 +66,14 @@ fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 /// Entries of the ⋯ menu. `Exit` is drawn after a separator.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
+    Transfer,
     Autostart,
     Advanced,
     Exit,
 }
 
-const MENU_ITEMS: [(MenuAction, &str); 3] = [
+const MENU_ITEMS: [(MenuAction, &str); 4] = [
+    (MenuAction::Transfer, "Import / Export Settings…"),
     (MenuAction::Autostart, "Autostart…"),
     (MenuAction::Advanced, "Advanced…"),
     (MenuAction::Exit, "Exit"),
@@ -266,6 +273,9 @@ pub struct App {
     /// Why the last captured combo was refused (shown while recording).
     record_hint: Option<String>,
     admin_status: Option<String>,
+    transfer: Option<transfer::Panel>,
+    transfer_win: ChildWindow,
+    import_result: Option<Receiver<ImportResult>>,
     autostart_open: bool,
     autostart_sel: AutostartMethod,
 
@@ -282,6 +292,7 @@ pub struct App {
     /// The ⋯ menu is drawn in this window as a floating card under the
     /// button (see `menu_popup`).
     menu_open: bool,
+    focus_menu: bool,
     /// ⋯ button rect from the previous frame — the menu is anchored to it.
     menu_button_rect: egui::Rect,
     /// Menu card rect from the previous frame, for click-outside tests.
@@ -296,9 +307,6 @@ pub struct App {
     diag_copied: bool,
     /// Filled by the thread that builds the diagnostics report.
     report_slot: Arc<std::sync::Mutex<Option<String>>>,
-    /// "Start minimized" changed while the window was open: the entry is
-    /// re-applied once, when the window closes, instead of on every click.
-    autostart_dirty: bool,
     /// Set while a theme change is fading.
     fade: Option<Fade>,
 }
@@ -317,52 +325,55 @@ impl App {
         // command left by an earlier version. Repairing it silently would
         // hide the problem, so a note is kept for the Autostart window.
         {
-            let shared = shared.clone();
-            std::thread::spawn(move || {
-                let method = shared.config.lock().unwrap().autostart;
-                if method == AutostartMethod::None {
-                    return;
-                }
-                let state = config::autostart_state(method);
-                crate::diag::log(&format!("autostart check: {state:?}"));
-                if !state.is_broken() {
-                    // A stale-but-valid path is reported in the Autostart
-                    // window, not rewritten behind the user's back.
-                    if state.is_stale_but_valid() {
-                        if let Some(note) = state.message() {
-                            *shared.autostart_note.lock().unwrap() = Some(note);
+            let method = shared.config.lock().unwrap().autostart;
+            if method != AutostartMethod::None {
+                let shared = shared.clone();
+                shared.autostart_pending.store(true, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _pending = PendingGuard(shared.clone());
+                    let state = config::autostart_state(method);
+                    crate::diag::log(&format!("autostart check: {state:?}"));
+                    if !state.is_broken() {
+                        // A stale-but-valid path is reported in the Autostart
+                        // window, not rewritten behind the user's back.
+                        if state.is_stale_but_valid() {
+                            if let Some(note) = state.message() {
+                                *shared.autostart_note.lock().unwrap() = Some(note);
+                            }
+                        }
+                        return;
+                    }
+                    let start_minimized = shared.config.lock().unwrap().start_minimized;
+                    // Recreating the logon task needs administrator rights; a
+                    // background repair cannot ask for them.
+                    let allowed = !method.requires_admin() || elevation::is_elevated();
+                    let repaired =
+                        allowed && config::apply_autostart(method, start_minimized).is_ok();
+                    crate::diag::log(&format!("autostart repair: ok={repaired}"));
+                    match (allowed, repaired) {
+                        // Nothing was attempted, so this is not a failure - just
+                        // something the user has to do.
+                        (false, _) => {
+                            let note = state
+                                .message()
+                                .unwrap_or_else(|| "Autostart entry needs attention.".into());
+                            *shared.autostart_note.lock().unwrap() =
+                                Some(format!("{note} Needs administrator rights to repair."));
+                        }
+                        (true, true) => {
+                            *shared.autostart_note.lock().unwrap() =
+                                Some("Autostart entry repaired.".into());
+                        }
+                        (true, false) => {
+                            let note = state
+                                .message()
+                                .unwrap_or_else(|| "Autostart entry is broken.".into());
+                            *shared.autostart_error.lock().unwrap() =
+                                Some(format!("{note} Repair failed — re-apply it by hand."));
                         }
                     }
-                    return;
-                }
-                let start_minimized = shared.config.lock().unwrap().start_minimized;
-                // Recreating the logon task needs administrator rights; a
-                // background repair cannot ask for them.
-                let allowed = !method.requires_admin() || elevation::is_elevated();
-                let repaired = allowed && config::apply_autostart(method, start_minimized).is_ok();
-                crate::diag::log(&format!("autostart repair: ok={repaired}"));
-                match (allowed, repaired) {
-                    // Nothing was attempted, so this is not a failure - just
-                    // something the user has to do.
-                    (false, _) => {
-                        let note = state
-                            .message()
-                            .unwrap_or_else(|| "Autostart entry needs attention.".into());
-                        *shared.autostart_note.lock().unwrap() =
-                            Some(format!("{note} Needs administrator rights to repair."));
-                    }
-                    (true, true) => {
-                        *shared.autostart_note.lock().unwrap() = state.message();
-                    }
-                    (true, false) => {
-                        let note = state
-                            .message()
-                            .unwrap_or_else(|| "Autostart entry is broken.".into());
-                        *shared.autostart_error.lock().unwrap() =
-                            Some(format!("{note} Repair failed — re-apply it by hand."));
-                    }
-                }
-            });
+                });
+            }
         }
 
         if start_hidden {
@@ -408,6 +419,9 @@ impl App {
             recording: false,
             record_hint: None,
             admin_status: None,
+            transfer: None,
+            transfer_win: ChildWindow::default(),
+            import_result: None,
             autostart_open: false,
             autostart_sel: AutostartMethod::RegistryRun,
 
@@ -419,6 +433,7 @@ impl App {
             confirm_win: ChildWindow::default(),
             advanced_win: ChildWindow::default(),
             menu_open: false,
+            focus_menu: false,
             menu_button_rect: egui::Rect::NOTHING,
             menu_rect: egui::Rect::NOTHING,
             menu_opened_at: 0.0,
@@ -426,7 +441,6 @@ impl App {
             rec_down: std::collections::HashSet::new(),
             diag_copied: false,
             report_slot: Arc::new(std::sync::Mutex::new(None)),
-            autostart_dirty: false,
             fade: None,
         }
     }
@@ -435,110 +449,208 @@ impl App {
         self.shared.config.lock().unwrap().clone()
     }
 
+    fn save_settings(&self, update: impl FnOnce(&Config) -> Config) -> bool {
+        let saved = self.shared.update_config(update);
+        if let Err(e) = saved.as_ref() {
+            crate::diag::log(&format!("settings could not be saved: {e}"));
+        }
+        self.shared
+            .settings_save_failed
+            .store(saved.is_err(), Ordering::SeqCst);
+        saved.is_ok()
+    }
+
     fn set_hotkey(&self, hotkey: Hotkey) {
-        let next = {
-            let cfg = self.shared.config.lock().unwrap();
-            let mut next = cfg.clone();
-            next.hotkey = hotkey;
-            next
-        };
-        let _ = config::save(&next);
-        *self.shared.config.lock().unwrap() = next;
+        self.save_settings(|cfg| Config {
+            hotkey,
+            ..cfg.clone()
+        });
     }
 
     fn set_autostart(&mut self, ctx: &egui::Context, method: AutostartMethod) {
-        // The method is recorded only once the entry really exists, so the
-        // window can never claim an autostart that is not there.
-        let start_minimized = self.shared.config.lock().unwrap().start_minimized;
-        *self.shared.autostart_error.lock().unwrap() = None;
-        // This apply already carries the current "start minimized" value.
-        self.autostart_dirty = false;
-        self.apply_autostart(ctx, method, start_minimized);
+        let cfg = self.config();
+        self.apply_autostart(ctx, method, cfg.start_minimized);
     }
 
-    fn set_start_minimized(&mut self, _ctx: &egui::Context, on: bool) {
-        {
-            let mut cfg = self.shared.config.lock().unwrap();
-            cfg.start_minimized = on;
-            let _ = config::save(&cfg);
+    fn set_start_minimized(&self, on: bool) {
+        if !self.shared.autostart_pending.load(Ordering::SeqCst) {
+            self.save_settings(|cfg| Config {
+                start_minimized: on,
+                ..cfg.clone()
+            });
         }
-        // Re-applying the entry is what costs a UAC prompt, so it happens
-        // once when the window closes rather than on every click.
-        self.autostart_dirty = true;
     }
 
-    /// Apply the autostart entry. The logon task needs administrator rights,
-    /// so it is created by a short-lived elevated helper. The running
-    /// instance is not restarted: it keeps its window, tray icon and hook.
     fn apply_autostart(
         &mut self,
         ctx: &egui::Context,
         method: AutostartMethod,
         start_minimized: bool,
     ) {
+        self.start_autostart_update(
+            ctx,
+            AutostartUpdate {
+                previous: self.config().autostart,
+                method,
+                start_minimized,
+            },
+            Transfer {
+                autostart: Some(method),
+                ..Transfer::default()
+            },
+            false,
+        );
+    }
+
+    fn set_caps_combo(&self, caps_combo: CapsCombo) {
+        self.save_settings(|cfg| Config {
+            caps_combo,
+            ..cfg.clone()
+        });
+    }
+
+    fn import_settings(&mut self, ctx: &egui::Context, displayed: &Config, selection: Transfer) {
+        if selection == Transfer::default() || self.shared.autostart_pending.load(Ordering::SeqCst)
+        {
+            return;
+        }
+
+        let current = self.config();
+        let next = selection.apply(&current);
+        let update = AutostartUpdate::between(&current, &next);
+        // Keep the Windows confirmation tied to the entry described in the UI.
+        if update != AutostartUpdate::between(displayed, &selection.apply(displayed)) {
+            if let Some(panel) = &mut self.transfer {
+                panel.set_result(Err("Autostart changed. Review the preview again."));
+            }
+            return;
+        }
+        let Some(update) = update else {
+            let result = if next == current {
+                Ok("No changes to import.")
+            } else if self.save_settings(|cfg| selection.apply(cfg)) {
+                worker::refresh_tray(&self.shared, &self.cmds);
+                Ok("Settings imported.")
+            } else {
+                Err("Could not save settings. No changes were applied.")
+            };
+            if let Some(panel) = &mut self.transfer {
+                panel.set_result(result);
+            }
+            return;
+        };
+
+        self.start_autostart_update(ctx, update, selection, true);
+    }
+
+    /// The regular Autostart window and transfer both use this worker. Keep
+    /// the proposed settings out of the config until Windows reports success.
+    fn start_autostart_update(
+        &mut self,
+        ctx: &egui::Context,
+        update: AutostartUpdate,
+        selection: Transfer,
+        importing: bool,
+    ) {
+        if update.requires_task_removal_first() {
+            let message = "Turn off the scheduled task before choosing another autostart method.";
+            *self.shared.autostart_error.lock().unwrap() = Some(message.into());
+            if let Some(panel) = &mut self.transfer {
+                panel.set_result(Err(message));
+            }
+            return;
+        }
+        if self.shared.autostart_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.autostart_note = None;
+        *self.shared.autostart_note.lock().unwrap() = None;
+        *self.shared.autostart_error.lock().unwrap() = None;
         let shared = self.shared.clone();
         let ctx = ctx.clone();
-        shared.autostart_pending.store(true, Ordering::SeqCst);
+        let cmds = self.cmds.clone();
+        let response = importing.then(|| {
+            let (send, receive) = mpsc::channel();
+            self.import_result = Some(receive);
+            send
+        });
         std::thread::spawn(move || {
-            // Clears the hint even if this thread panics half way through.
-            let _pending = PendingGuard(shared.clone());
-            // Every method shells out to schtasks or writes the registry, so
-            // none of it belongs on the thread that draws the window.
-            let outcome = if method.requires_admin() && !elevation::is_elevated() {
-                let args = format!("--apply-autostart {}", method.key());
-                let ok = elevation::run_elevated_wait(&args);
-                crate::diag::log(&format!("autostart helper finished: ok={ok}"));
-                // No retry here: a second attempt would only show the UAC
-                // prompt again.
-                if ok {
-                    Ok(())
-                } else {
-                    Err("administrator rights were not granted".to_string())
-                }
-            } else {
-                // A second attempt costs nothing and covers a transient
-                // schtasks or antivirus hiccup.
-                match config::apply_autostart(method, start_minimized) {
-                    Ok(()) => Ok(()),
-                    Err(first) => {
-                        crate::diag::log(&format!("autostart failed, retrying: {first}"));
-                        std::thread::sleep(std::time::Duration::from_millis(400));
-                        config::apply_autostart(method, start_minimized)
-                            .map_err(|second| format!("{second}"))
+            let pending = PendingGuard(shared.clone());
+            let outcome = elevation::apply_autostart(
+                update.method,
+                update.start_minimized,
+                update.needs_admin(),
+            )
+            .and_then(|_| {
+                // Keep any concurrent edits to fields the user did not select.
+                shared
+                    .update_config(|cfg| selection.apply(cfg))
+                    .map_err(|e| {
+                        crate::diag::log(&format!("autostart settings could not be saved: {e}"));
+                        "Windows entry changed, but settings could not be saved."
+                    })
+            });
+            let result = match outcome {
+                Ok(()) => {
+                    shared.settings_save_failed.store(false, Ordering::SeqCst);
+                    if selection.enabled.is_some() {
+                        worker::refresh_tray(&shared, &cmds);
                     }
+                    *shared.autostart_note.lock().unwrap() = Some("Autostart updated.".to_string());
+                    Ok("Settings imported.")
+                }
+                Err(message) => {
+                    *shared.autostart_error.lock().unwrap() = Some(message.to_string());
+                    Err(message)
                 }
             };
-
-            match outcome {
-                Ok(()) => {
-                    crate::diag::log(&format!("autostart applied: {}", method.key()));
-                    {
-                        let mut cfg = shared.config.lock().unwrap();
-                        cfg.autostart = method;
-                        let _ = config::save(&cfg);
-                    }
-                    *shared.autostart_error.lock().unwrap() = None;
-                    *shared.autostart_note.lock().unwrap() = Some("Autostart updated.".to_string());
-                }
-                Err(e) => {
-                    crate::diag::log(&format!("autostart failed: {e}"));
-                    *shared.autostart_error.lock().unwrap() =
-                        Some(format!("Autostart was not updated: {e}"));
-                }
+            drop(pending);
+            if let Some(response) = response {
+                let _ = response.send(result);
             }
             ctx.request_repaint();
         });
     }
 
-    fn set_caps_combo(&self, combo: CapsCombo) {
-        let next = {
-            let cfg = self.shared.config.lock().unwrap();
-            let mut next = cfg.clone();
-            next.caps_combo = combo;
-            next
-        };
-        let _ = config::save(&next);
-        *self.shared.config.lock().unwrap() = next;
+    fn transfer_viewport(&mut self, ctx: &egui::Context, cfg: &Config) {
+        let builder = self
+            .child_builder(ctx, "Import / Export Settings", [340.0, 330.0])
+            .with_visible(self.transfer_win.shown);
+        let mut action = None;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("settings-transfer-window"),
+            builder,
+            |ctx, _class| {
+                if !self.transfer_win.ready(ctx) {
+                    return;
+                }
+                let pending = self.import_result.is_some();
+                let close = ctx.input(|i| i.viewport().close_requested());
+                if close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                if !pending && (close || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+                    action = Some(transfer::Action::Close);
+                    return;
+                }
+                if let Some(panel) = &mut self.transfer {
+                    let blocked = self.shared.autostart_pending.load(Ordering::SeqCst);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            action = panel.show(ui, cfg, pending, blocked, self.elevated);
+                        });
+                    });
+                }
+            },
+        );
+        match action {
+            Some(transfer::Action::Close) => {
+                self.transfer = None;
+                self.transfer_win.reset();
+            }
+            Some(transfer::Action::Apply(selection)) => self.import_settings(ctx, cfg, selection),
+            None => {}
+        }
     }
 
     /// Read the physical key state while recording and turn the first
@@ -586,7 +698,21 @@ impl App {
         }
     }
 
+    fn stop_recording(&mut self) {
+        self.shared.capturing.store(false, Ordering::SeqCst);
+        self.shared.capture.lock().unwrap().take();
+        self.recording = false;
+        self.record_hint = None;
+        self.rec_down.clear();
+    }
+
     fn quit(&mut self) {
+        // Do not tear down the process between changing Windows and saving.
+        // Taking the same flag also prevents a new update during shutdown.
+        if self.shared.autostart_pending.swap(true, Ordering::SeqCst) {
+            self.admin_status = Some("Wait for the Windows update before exiting.".into());
+            return;
+        }
         let _ = self.cmds.send(WorkerCmd::Shutdown);
         worker::notify(&self.shared);
         if let Some(h) = self.worker.take() {
@@ -668,18 +794,25 @@ impl App {
     /// Put the settings back to their defaults, and make the autostart entry
     /// follow: removed, or rewritten with the default argument list.
     fn reset_settings(&mut self, ctx: &egui::Context, clear_autostart: bool) {
+        if self.shared.autostart_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        let original = self.config();
         let method = if clear_autostart {
             AutostartMethod::None
         } else {
-            self.shared.config.lock().unwrap().autostart
+            original.autostart
         };
-        {
-            let mut cfg = self.shared.config.lock().unwrap();
-            *cfg = Config::default();
-            cfg.autostart = method;
-            let _ = config::save(&cfg);
+        if !self.save_settings(|cfg| Config {
+            autostart: cfg.autostart,
+            ..Config::default()
+        }) {
+            self.confirm_open = false;
+            self.confirm_win.reset();
+            return;
         }
-        crate::diag::log(&format!("settings reset, autostart={}", method.key()));
+        worker::refresh_tray(&self.shared, &self.cmds);
+        crate::diag::log("settings reset");
 
         self.confirm_open = false;
         self.confirm_win.reset();
@@ -688,7 +821,9 @@ impl App {
         // The keyboard hook reads the configuration on every event, so the
         // default hotkey is live immediately; the entry still has to be
         // rewritten to match.
-        self.apply_autostart(ctx, method, true);
+        if clear_autostart || method != AutostartMethod::None {
+            self.apply_autostart(ctx, method, true);
+        }
         ctx.request_repaint();
     }
 
@@ -829,45 +964,51 @@ impl App {
                     };
                     let mut on = cfg.autostart != AutostartMethod::None;
 
-                    ui.horizontal(|ui| {
-                        ui.label("Autostart");
-                        if toggle_ui(ui, &mut on).changed() {
-                            self.set_autostart(ctx, if on { sel } else { AutostartMethod::None });
-                        }
-                    });
+                    let applying = self.shared.autostart_pending.load(Ordering::SeqCst);
+                    ui.add_enabled_ui(!applying, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Autostart");
+                            if toggle_ui(ui, &mut on).changed() {
+                                self.set_autostart(
+                                    ctx,
+                                    if on { sel } else { AutostartMethod::None },
+                                );
+                            }
+                        });
 
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Method:");
-                        // Always enabled: pick the method first, then flip
-                        // the toggle — or switch methods while already on.
-                        egui::ComboBox::from_id_salt("autostart-method")
-                            .selected_text(sel.title())
-                            .show_ui(ui, |ui| {
-                                for m in AutostartMethod::ALL {
-                                    let label = if m.requires_admin() {
-                                        format!("{} (recommended)", m.title())
-                                    } else {
-                                        m.title().to_string()
-                                    };
-                                    if ui.selectable_label(sel == m, label).clicked() {
-                                        self.autostart_sel = m;
-                                        if on {
-                                            self.set_autostart(ctx, m);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Method:");
+                            // Always enabled: pick the method first, then flip
+                            // the toggle — or switch methods while already on.
+                            egui::ComboBox::from_id_salt("autostart-method")
+                                .selected_text(sel.title())
+                                .show_ui(ui, |ui| {
+                                    for m in AutostartMethod::ALL {
+                                        let label = if m.requires_admin() {
+                                            format!("{} (recommended)", m.title())
+                                        } else {
+                                            m.title().to_string()
+                                        };
+                                        if ui.selectable_label(sel == m, label).clicked() {
+                                            self.autostart_sel = m;
+                                            if on {
+                                                self.set_autostart(ctx, m);
+                                            }
                                         }
                                     }
-                                }
-                            });
-                    });
+                                });
+                        });
 
-                    ui.add_space(8.0);
-                    let mut minimized = cfg.start_minimized;
-                    if ui
-                        .checkbox(&mut minimized, "Start minimized in the tray")
-                        .changed()
-                    {
-                        self.set_start_minimized(ctx, minimized);
-                    }
+                        ui.add_space(8.0);
+                        let mut minimized = cfg.start_minimized;
+                        if ui
+                            .checkbox(&mut minimized, "Start minimized in the tray")
+                            .changed()
+                        {
+                            self.set_start_minimized(minimized);
+                        }
+                    });
 
                     // What Windows will actually run. The autostart questions
                     // that took the longest to answer were always about this
@@ -965,6 +1106,7 @@ impl App {
         );
 
         let mut chosen = None;
+        let focus_menu = std::mem::take(&mut self.focus_menu);
         let area = egui::Area::new(egui::Id::new("rasklad-main-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -997,7 +1139,13 @@ impl App {
                         egui::vec2(content_w, MENU_ITEM_H),
                         egui::Sense::click(),
                     );
-                    let hot = resp.hovered();
+                    if focus_menu && action == MenuAction::Transfer {
+                        resp.request_focus();
+                    }
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                    });
+                    let hot = resp.hovered() || resp.has_focus();
                     if hot {
                         ui.painter().rect_filled(rect, 4.0, hover_fill);
                     }
@@ -1019,8 +1167,13 @@ impl App {
         self.menu_rect = shown.response.rect;
 
         if let Some(action) = chosen {
+            ctx.request_repaint();
             self.menu_open = false;
             match action {
+                MenuAction::Transfer => {
+                    self.stop_recording();
+                    self.transfer.get_or_insert_with(transfer::Panel::default);
+                }
                 MenuAction::Autostart => self.autostart_open = true,
                 MenuAction::Advanced => self.advanced_open = true,
                 MenuAction::Exit => self.quit(),
@@ -1048,8 +1201,25 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(result) = self.import_result.as_ref() {
+            let result = match result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Could not finish the Windows update."))
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.import_result = None;
+                if let Some(panel) = &mut self.transfer {
+                    panel.set_result(result);
+                }
+            }
+        }
+
         // Hotkey capture finished in the hook.
-        if let Some(res) = self.shared.capture.lock().unwrap().take() {
+        let capture = self.shared.capture.lock().unwrap().take();
+        if let Some(res) = capture.filter(|_| self.recording && self.transfer.is_none()) {
             match res {
                 CaptureResult::Captured(hk) => {
                     self.recording = false;
@@ -1121,7 +1291,7 @@ impl eframe::App for App {
         // Hotkey capture also runs here, not only in the hook: the global
         // hook is not called for keystrokes aimed at our own window on this
         // machine, and recording is always done in this window.
-        if self.recording {
+        if self.recording && self.transfer.is_none() {
             ctx.request_repaint_after(Duration::from_millis(16));
             self.poll_capture();
         }
@@ -1138,22 +1308,23 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // No in-window title — the title bar already says "Rasklad".
-            // The ⋯ button shares the subtitle row so no dead strip is left.
+            // The settings button shares the subtitle row.
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new("Switch keyboard layout with a custom hotkey.")
-                        .selectable(true),
-                );
+                ui.add(egui::Label::new("Switch keyboard layout with a hotkey.").selectable(true));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // The menu is drawn by `menu_popup` — a measured width,
                     // so labels never wrap, and anchored to this button.
-                    let resp = ui.button("…");
+                    let resp = ui.button("Settings").on_hover_text("Settings menu");
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Settings menu")
+                    });
                     self.menu_button_rect = resp.rect;
                     if resp.clicked() {
                         if self.menu_open {
                             self.menu_open = false;
                         } else {
                             self.menu_open = true;
+                            self.focus_menu = true;
                             self.menu_opened_at = ctx.input(|i| i.time);
                         }
                     }
@@ -1163,8 +1334,11 @@ impl eframe::App for App {
 
             let mut enabled = cfg.enabled;
             ui.horizontal(|ui| {
-                if toggle_ui(ui, &mut enabled).changed() {
-                    worker::set_enabled(&self.shared, &self.cmds, enabled);
+                if toggle_ui(ui, &mut enabled).changed()
+                    && !worker::set_enabled(&self.shared, &self.cmds, enabled)
+                {
+                    enabled = cfg.enabled;
+                    ctx.request_repaint();
                 }
                 ui.label(if enabled { "Enabled" } else { "Disabled" });
             });
@@ -1181,7 +1355,11 @@ impl eframe::App for App {
                         self.shared.capturing.store(false, Ordering::SeqCst);
                     }
                 } else {
-                    if ui.button("Record").clicked() {
+                    if ui
+                        .add_enabled(self.transfer.is_none(), egui::Button::new("Record"))
+                        .clicked()
+                    {
+                        self.stop_recording();
                         self.recording = true;
                         self.record_hint = None;
                         // Seed with keys already held so a modifier that was
@@ -1216,7 +1394,9 @@ impl eframe::App for App {
                 );
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new("won't work in elevated windows.").selectable(true));
-                    if link_label(ui, "relaunch as admin").clicked() {
+                    if !self.shared.autostart_pending.load(Ordering::SeqCst)
+                        && link_label(ui, "relaunch as admin").clicked()
+                    {
                         if elevation::relaunch_elevated() {
                             self.quit();
                         } else {
@@ -1226,9 +1406,14 @@ impl eframe::App for App {
                         }
                     }
                 });
-                if let Some(err) = &self.admin_status {
-                    ui.colored_label(error_color(ui), err.as_str());
-                }
+            }
+            if let Some(err) = &self.admin_status {
+                ui.colored_label(error_color(ui), err.as_str());
+            }
+
+            if self.shared.settings_save_failed.load(Ordering::SeqCst) {
+                ui.colored_label(error_color(ui), "Settings were not saved.");
+                fit_height(ctx, ui, 340.0);
             }
 
             // Version in the corner: painted, not laid out, so it costs no
@@ -1244,6 +1429,9 @@ impl eframe::App for App {
             );
         });
 
+        if self.transfer.is_some() {
+            self.transfer_viewport(ctx, &cfg);
+        }
         if self.autostart_open {
             self.autostart_viewport(ctx, &cfg);
         }
@@ -1275,6 +1463,9 @@ fn spawn_events(
 ) {
     // Used by the menu and by `--reset`, which asks through a named event.
     let shutdown = |cmds: &Sender<WorkerCmd>, shared: &Shared| {
+        if shared.autostart_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let _ = cmds.send(WorkerCmd::Shutdown);
         worker::notify(shared);
         // Give the worker a moment to unhook and drop the tray icon before
@@ -1348,6 +1539,7 @@ fn spawn_events(
         if quit_event != 0 {
             let event = HANDLE(quit_event as *mut _);
             if unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0 {
+                let _ = unsafe { ResetEvent(event) };
                 crate::diag::log("quit requested from another process");
                 shutdown(&cmds, &shared);
             }

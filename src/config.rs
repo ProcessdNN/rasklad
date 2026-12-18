@@ -25,6 +25,10 @@ impl AutostartMethod {
         matches!(self, Self::ScheduledTask)
     }
 
+    pub(crate) fn is_per_user(self) -> bool {
+        matches!(self, Self::RegistryRun | Self::StartupFolder)
+    }
+
     /// Stable identifier, used on the helper's command line.
     pub fn key(self) -> &'static str {
         match self {
@@ -123,6 +127,43 @@ impl CapsCombo {
     }
 }
 
+/// A matching task needs no rewrite. Only a job inspected as already
+/// present can be force-replaced by the fixed scheduler operation.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskEdit {
+    Create,
+    Replace,
+    Remove,
+}
+
+#[cfg(any(windows, test))]
+impl TaskEdit {
+    fn plan(enable: bool, existing_matches: Option<bool>) -> Option<Self> {
+        match (enable, existing_matches) {
+            (true, None) => Some(Self::Create),
+            (true, Some(false)) => Some(Self::Replace),
+            (false, Some(_)) => Some(Self::Remove),
+            _ => None,
+        }
+    }
+}
+
+/// A trigger may be unfiltered, but the task always needs a verified
+/// run-as account. An explicitly filtered trigger must name the same user.
+#[cfg(any(windows, test))]
+fn check_task_accounts<T: ?Sized, E>(
+    principal: &T,
+    filter: Option<&T>,
+    mut require_caller: impl FnMut(&T) -> Result<(), E>,
+) -> Result<(), E> {
+    require_caller(principal)?;
+    if let Some(user) = filter {
+        require_caller(user)?;
+    }
+    Ok(())
+}
+
 /// What the OS actually has registered for autostart.
 ///
 /// The registry value / shortcut / scheduled task outlives the binary it
@@ -154,7 +195,7 @@ impl AutostartState {
     pub fn is_broken(&self) -> bool {
         match self {
             Self::Missing | Self::Empty => true,
-            Self::Stale(path) => !std::path::Path::new(path).exists(),
+            Self::Stale(path) => matches!(std::path::Path::new(path).try_exists(), Ok(false)),
             Self::Disabled | Self::Ok | Self::Unknown => false,
         }
     }
@@ -169,17 +210,17 @@ impl AutostartState {
         match self {
             Self::Disabled | Self::Ok => None,
             Self::Unknown => Some("Could not check the autostart entry.".into()),
-            Self::Missing => Some("Autostart entry was missing — recreated.".into()),
-            Self::Empty => Some("Autostart entry had no path — repaired.".into()),
+            Self::Missing => Some("The autostart entry is missing.".into()),
+            Self::Empty => Some("The autostart entry has no executable path.".into()),
             Self::Stale(p) if std::path::Path::new(p).exists() => Some(format!(
                 "Autostart points to {p} — not this exe. Re-apply it to repoint."
             )),
-            Self::Stale(_) => Some("Autostart pointed to a missing exe — repointed here.".into()),
+            Self::Stale(_) => Some("The autostart executable could not be found.".into()),
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// Master on/off switch for the layout-switch hotkey.
     #[serde(default = "default_true")]
@@ -213,31 +254,35 @@ impl Default for Config {
     }
 }
 
+/// Read settings from a file, or use defaults when it cannot be loaded.
+#[cfg(any(windows, test))]
+fn load_from(path: &std::path::Path) -> Config {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+        Err(_) => Config::default(),
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::fs;
     use std::io;
     use std::path::PathBuf;
 
-    use super::{AutostartMethod, AutostartState, Config};
+    use super::{check_task_accounts, AutostartMethod, AutostartState, Config, TaskEdit};
 
     /// Name of the logon task in Task Scheduler.
     const TASK_NAME: &str = "Rasklad";
 
-    /// Forget everything: the next start reads the defaults.
-    pub fn delete() {
-        let _ = std::fs::remove_file(config_path());
-    }
+    pub(crate) const TURN_OFF_TASK_FIRST: &str =
+        "Turn off the scheduled task in Autostart before choosing another method.";
 
-    /// True when a logon task exists, whatever state it is in.
-    ///
-    /// Used to decide whether removing the autostart needs the elevated
-    /// helper: deleting a highest-privileges task needs administrator rights.
-    pub fn task_present() -> bool {
-        !matches!(
-            autostart_state(AutostartMethod::ScheduledTask),
-            AutostartState::Missing
-        )
+    /// Forget everything: the next start reads the defaults.
+    pub fn delete() -> io::Result<()> {
+        match fs::remove_file(config_path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
     }
 
     pub fn config_path() -> PathBuf {
@@ -248,15 +293,7 @@ mod imp {
     }
 
     pub fn load() -> Config {
-        load_from(&config_path())
-    }
-
-    /// Split out so the "no file yet" path can be tested.
-    pub fn load_from(path: &std::path::Path) -> Config {
-        match fs::read_to_string(path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-            Err(_) => Config::default(),
-        }
+        super::load_from(&config_path())
     }
 
     pub fn save(cfg: &Config) -> io::Result<()> {
@@ -265,7 +302,7 @@ mod imp {
             fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap_or_default())?;
+        fs::write(&tmp, serde_json::to_string_pretty(cfg)?)?;
         fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -285,51 +322,37 @@ mod imp {
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
 
-        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-        else {
-            return AutostartState::Missing;
-        };
-        match key.get_value::<String, _>("rasklad") {
+        let result = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(RUN_KEY)
+            .and_then(|key| key.get_value::<String, _>("rasklad"));
+        match result {
             Ok(value) => judge(&value),
-            Err(_) => AutostartState::Missing,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => AutostartState::Missing,
+            Err(_) => AutostartState::Unknown,
         }
     }
 
     fn startup_state() -> AutostartState {
         let Ok(lnk) = startup_lnk_path() else {
-            return AutostartState::Missing;
+            return AutostartState::Unknown;
         };
-        if !lnk.exists() {
-            return AutostartState::Missing;
-        }
-        match shortcut_target(&lnk) {
-            Some(target) if target.trim().is_empty() => AutostartState::Empty,
-            Some(target) => judge(&target),
-            // Could not read the link back: recreate it rather than guess.
-            None => AutostartState::Empty,
+        match lnk.try_exists() {
+            Ok(false) => AutostartState::Missing,
+            Err(_) => AutostartState::Unknown,
+            Ok(true) => match shortcut_details(&lnk) {
+                Some((target, _)) => judge(&target),
+                None => AutostartState::Unknown,
+            },
         }
     }
 
     fn task_state() -> AutostartState {
-        let out = match schtasks(&[
-            "/Query".into(),
-            "/TN".into(),
-            TASK_NAME.into(),
-            "/XML".into(),
-        ]) {
-            Ok(out) if out.status.success() => out,
-            // schtasks exits with 1 when the task does not exist. Anything
-            // else - blocked, timed out, access denied - means the query
-            // failed, and reading that as "missing" used to send the app off
-            // to rebuild an entry that was probably fine.
-            Ok(out) if out.status.code() == Some(1) => return AutostartState::Missing,
-            _ => return AutostartState::Unknown,
-        };
-        let xml = String::from_utf8_lossy(&out.stdout);
-        match xml_tag(&xml, "Command") {
-            Some(cmd) => judge(&cmd),
-            None => AutostartState::Empty,
+        match task_details() {
+            Ok(None) => AutostartState::Missing,
+            Ok(Some(task)) if task.ready => judge(&task.path),
+            // An inaccessible task, disabled trigger or different account is
+            // not a missing entry and must not trigger automatic repair.
+            _ => AutostartState::Unknown,
         }
     }
 
@@ -368,30 +391,31 @@ mod imp {
         let Ok(current) = std::env::current_exe() else {
             return false;
         };
-        let norm =
-            |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        norm(path)
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&norm(&current).to_string_lossy())
+        if !path.is_absolute() {
+            return false;
+        }
+        match (fs::canonicalize(path), fs::canonicalize(current)) {
+            (Ok(path), Ok(current)) => path
+                .to_str()
+                .zip(current.to_str())
+                .is_some_and(|(path, current)| path.eq_ignore_ascii_case(current)),
+            _ => false,
+        }
     }
 
-    /// Value of the first `<name>…</name>` element in `xml`.
-    fn xml_tag(xml: &str, name: &str) -> Option<String> {
-        let open = format!("<{name}>");
-        let close = format!("</{name}>");
-        let start = xml.find(&open)? + open.len();
-        let end = xml[start..].find(&close)? + start;
-        Some(xml[start..end].trim().to_string())
-    }
-
-    /// Target of a `.lnk`, read back through the shell.
-    fn shortcut_target(lnk: &std::path::Path) -> Option<String> {
+    /// Target and arguments of a .lnk, read back through the shell.
+    fn shortcut_details(lnk: &std::path::Path) -> Option<(String, String)> {
         use windows::core::{Interface, HSTRING};
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
             COINIT_APARTMENTTHREADED, STGM_READ,
         };
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        fn text(buf: &[u16]) -> String {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        }
 
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
@@ -401,17 +425,14 @@ mod imp {
             persist
                 .Load(&HSTRING::from(lnk.to_string_lossy().as_ref()), STGM_READ)
                 .ok()?;
-            let mut buf = [0u16; 1024];
-            link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..len]))
+            let mut path = [0u16; 1024];
+            let mut args = [0u16; 1024];
+            link.GetPath(&mut path, std::ptr::null_mut(), 0).ok()?;
+            link.GetArguments(&mut args).ok()?;
+            Some((text(&path), text(&args)))
         }
     }
 
-    /// Disable every autostart mechanism, then enable the requested one.
-    /// Errors from disabling are ignored (the entry may simply not exist);
-    /// a failure to enable the requested method is reported.
-    /// Command line used by every autostart mechanism.
     /// The command line the autostart entry will hold, for the window to show.
     ///
     /// All three mechanisms run the same thing; the scheduled task adds its
@@ -440,66 +461,142 @@ mod imp {
         }
     }
 
-    pub fn apply_autostart(method: AutostartMethod, start_minimized: bool) -> io::Result<()> {
-        // Build the requested entry first. The old order disabled everything
-        // before creating anything, so a failure in the middle left the user
-        // with no autostart at all.
-        match method {
-            AutostartMethod::None => {}
-            AutostartMethod::RegistryRun => {
-                registry(true, start_minimized)?;
-                verify_registry()?;
-            }
-            AutostartMethod::StartupFolder => {
-                startup_folder(true, start_minimized)?;
-                match startup_lnk_path() {
-                    Ok(p) if p.exists() => {}
-                    _ => return Err(io::Error::other("shortcut was not created")),
-                }
-            }
-            AutostartMethod::ScheduledTask => {
-                scheduled_task(true, start_minimized)?;
-                verify_task()?;
-            }
+    pub fn apply_autostart(method: AutostartMethod, minimized: bool) -> io::Result<()> {
+        if !method.is_per_user() {
+            let enable = method == AutostartMethod::ScheduledTask;
+            apply_task_change(enable, minimized)?;
+            return finish_task_change(enable, minimized);
         }
+        // Never start writing a Run key or shortcut and only then discover
+        // a task to remove. A user must turn that task off separately.
+        if task_exists()? {
+            return Err(io::Error::other(TURN_OFF_TASK_FIRST));
+        }
+        if !entry_matches(method, minimized)? {
+            match method {
+                AutostartMethod::RegistryRun => registry(true, minimized)?,
+                AutostartMethod::StartupFolder => startup_folder(true, minimized)?,
+                _ => unreachable!(),
+            }
+            require_entry(entry_matches(method, minimized)?)?;
+        }
+        clear_other_user_entries(method, minimized)?;
+        verify_autostart(method, minimized)
+    }
 
-        // The three mechanisms are mutually exclusive. The new entry is in
-        // place by now, so the others can go.
-        match method {
-            AutostartMethod::RegistryRun => {
-                let _ = startup_folder(false, start_minimized);
-                let _ = scheduled_task(false, start_minimized);
-            }
-            AutostartMethod::StartupFolder => {
-                let _ = registry(false, start_minimized);
-                let _ = scheduled_task(false, start_minimized);
-            }
-            AutostartMethod::ScheduledTask => {
-                let _ = registry(false, start_minimized);
-                let _ = startup_folder(false, start_minimized);
-            }
-            AutostartMethod::None => {
-                let _ = registry(false, start_minimized);
-                let _ = startup_folder(false, start_minimized);
-                let _ = scheduled_task(false, start_minimized);
-            }
+    /// The only operations available inside a one-shot elevated helper.
+    /// Inspect any existing job before replacing or deleting it. If the
+    /// scheduler cannot establish its identity, leave it alone.
+    pub(crate) fn apply_task_change(enable: bool, minimized: bool) -> io::Result<()> {
+        let existing = task_details()?;
+        let matches = existing.as_ref().map(|task| task.matches(minimized));
+        let Some(edit) = TaskEdit::plan(enable, matches) else {
+            return Ok(());
+        };
+        if !crate::elevation::is_elevated() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The scheduled task needs Windows approval.",
+            ));
+        }
+        crate::elevation::CallerToken::current().map_err(io::Error::other)?;
+        scheduled_task(edit, minimized)?;
+        check_task_change(enable, minimized)
+    }
+
+    pub(crate) fn check_task_change(enable: bool, minimized: bool) -> io::Result<()> {
+        if enable {
+            require_entry(task_details()?.is_some_and(|task| task.matches(minimized)))
+        } else {
+            require_entry(!task_exists()?)
+        }
+    }
+
+    /// Called only in the requesting app, never by its elevated helper.
+    pub(crate) fn finish_task_change(enable: bool, minimized: bool) -> io::Result<()> {
+        check_task_change(enable, minimized)?;
+        let method = if enable {
+            AutostartMethod::ScheduledTask
+        } else {
+            AutostartMethod::None
+        };
+        clear_other_user_entries(method, minimized)?;
+        verify_autostart(method, minimized)
+    }
+
+    fn clear_other_user_entries(method: AutostartMethod, minimized: bool) -> io::Result<()> {
+        if method != AutostartMethod::RegistryRun && registry_exists()? {
+            registry(false, minimized)?;
+        }
+        if method != AutostartMethod::StartupFolder && startup_lnk_path()?.try_exists()? {
+            startup_folder(false, minimized)?;
         }
         Ok(())
     }
 
-    /// Read the Run value back to prove the entry is really there.
-    fn verify_registry() -> io::Result<()> {
-        use winreg::enums::HKEY_CURRENT_USER;
-        use winreg::RegKey;
+    /// Check that the selected entry matches and the alternatives are absent.
+    pub fn verify_autostart(method: AutostartMethod, minimized: bool) -> io::Result<()> {
+        if (method != AutostartMethod::RegistryRun && registry_exists()?)
+            || (method != AutostartMethod::StartupFolder && startup_lnk_path()?.try_exists()?)
+            || (method != AutostartMethod::ScheduledTask && task_exists()?)
+        {
+            return Err(io::Error::other(
+                "A different Windows autostart entry still exists.",
+            ));
+        }
+        require_entry(entry_matches(method, minimized)?)
+    }
 
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let key = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?;
-        let value: String = key.get_value("rasklad")?;
-        if value.contains("rasklad") {
+    fn require_entry(matches: bool) -> io::Result<()> {
+        if matches {
             Ok(())
         } else {
-            Err(io::Error::other("Run entry missing after write"))
+            Err(io::Error::other("Windows autostart entry did not match."))
         }
+    }
+
+    fn registry_exists() -> io::Result<bool> {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let result = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(RUN_KEY)
+            .and_then(|key| key.get_raw_value("rasklad"));
+        match result {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Distinguish an absent/mismatched entry from one we cannot inspect.
+    fn entry_matches(method: AutostartMethod, minimized: bool) -> io::Result<bool> {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        Ok(match method {
+            AutostartMethod::None => true,
+            AutostartMethod::RegistryRun => {
+                let value = RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey(RUN_KEY)
+                    .and_then(|key| key.get_value::<String, _>("rasklad"));
+                match value {
+                    Ok(value) => value == launch_command(&std::env::current_exe()?, minimized),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(e),
+                }
+            }
+            AutostartMethod::StartupFolder => {
+                let link = startup_lnk_path()?;
+                if !link.try_exists()? {
+                    return Ok(false);
+                }
+                let (path, args) = shortcut_details(&link)
+                    .ok_or_else(|| io::Error::other("Could not read the Startup shortcut."))?;
+                same_exe(std::path::Path::new(&path)) && args == launch_arguments(minimized)
+            }
+            AutostartMethod::ScheduledTask => {
+                task_details()?.is_some_and(|task| task.matches(minimized))
+            }
+        })
     }
 
     /// Run schtasks without a console window — otherwise a console flash
@@ -510,34 +607,172 @@ mod imp {
         use std::process::Command;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("schtasks")
+        // An elevated helper must not search a caller-controlled PATH or
+        // working directory for its scheduler executable.
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut dir = [0u16; 32768];
+        let count = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
+        if count == 0 || count >= dir.len() {
+            return Err(io::Error::other(
+                "Could not locate the Windows system directory.",
+            ));
+        }
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(&dir[..count]));
+        Command::new(dir.join("schtasks.exe"))
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
     }
 
-    /// `schtasks /Query` succeeding proves the task exists.
-    fn verify_task() -> io::Result<()> {
-        let out = schtasks(&["/Query".into(), "/TN".into(), TASK_NAME.into()])?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("task missing after creation"))
+    /// Task Scheduler's query API distinguishes a missing task from a failed
+    /// query. It also reads the executable and arguments without parsing
+    /// schtasks output or relying on its language or encoding.
+    fn with_task<T>(
+        read: impl FnOnce(
+            windows::Win32::System::TaskScheduler::IRegisteredTask,
+        ) -> windows::core::Result<T>,
+    ) -> io::Result<Option<T>> {
+        use windows::core::{BSTR, HRESULT};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+        use windows::Win32::System::Variant::VARIANT;
+
+        struct Com;
+        impl Drop for Com {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+
+        const NOT_FOUND: HRESULT = HRESULT(0x80070002_u32 as i32);
+        let query = || -> windows::core::Result<_> {
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+                let _com = Com;
+                let service: ITaskService =
+                    CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+                let empty = VARIANT::default();
+                service.Connect(&empty, &empty, &empty, &empty)?;
+                let folder = service.GetFolder(&BSTR::from("\\"))?;
+                let task = match folder.GetTask(&BSTR::from(TASK_NAME)) {
+                    Ok(task) => task,
+                    Err(error) if error.code() == NOT_FOUND => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                read(task).map(Some)
+            }
+        };
+        query().map_err(io::Error::other)
+    }
+
+    pub(crate) fn task_exists() -> io::Result<bool> {
+        with_task(|_| Ok(())).map(|task| task.is_some())
+    }
+
+    struct TaskDetails {
+        path: String,
+        args: String,
+        ready: bool,
+    }
+
+    impl TaskDetails {
+        fn matches(&self, minimized: bool) -> bool {
+            let path = self
+                .path
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&self.path);
+            self.ready
+                && same_exe(std::path::Path::new(path))
+                && self.args == launch_arguments(minimized)
         }
     }
 
-    /// HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+    fn task_details() -> io::Result<Option<TaskDetails>> {
+        use crate::elevation::CallerToken;
+        use windows::core::{Error, Interface, BSTR};
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::System::TaskScheduler::{
+            IExecAction, ILogonTrigger, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST,
+            TASK_TRIGGER_LOGON,
+        };
+
+        with_task(|task| unsafe {
+            let definition = task.Definition()?;
+            let principal = definition.Principal()?;
+            let mut user = BSTR::new();
+            let mut logon_type = Default::default();
+            let mut run_level = Default::default();
+            principal.UserId(&mut user)?;
+            principal.LogonType(&mut logon_type)?;
+            principal.RunLevel(&mut run_level)?;
+            let caller = CallerToken::current()?;
+
+            let actions = definition.Actions()?;
+            let triggers = definition.Triggers()?;
+            let mut action_count = 0;
+            let mut trigger_count = 0;
+            actions.Count(&mut action_count)?;
+            triggers.Count(&mut trigger_count)?;
+            if logon_type != TASK_LOGON_INTERACTIVE_TOKEN || action_count != 1 || trigger_count != 1
+            {
+                return Err(Error::from_hresult(E_FAIL));
+            }
+
+            let trigger = triggers.get_Item(1)?;
+            let mut trigger_type = Default::default();
+            let mut enabled = Default::default();
+            trigger.Type(&mut trigger_type)?;
+            trigger.Enabled(&mut enabled)?;
+            if trigger_type != TASK_TRIGGER_LOGON {
+                return Err(Error::from_hresult(E_FAIL));
+            }
+            let mut filter = BSTR::new();
+            trigger.cast::<ILogonTrigger>()?.UserId(&mut filter)?;
+            // /SC ONLOGON historically produces an unfiltered trigger.
+            check_task_accounts(&user, (!filter.is_empty()).then_some(&filter), |id| {
+                caller.require_account(id)
+            })?;
+
+            let action: IExecAction = actions.get_Item(1)?.cast()?;
+            let mut path = BSTR::new();
+            let mut args = BSTR::new();
+            action.Path(&mut path)?;
+            action.Arguments(&mut args)?;
+            Ok(TaskDetails {
+                path: String::try_from(&path).map_err(|_| Error::from_hresult(E_FAIL))?,
+                args: String::try_from(&args).map_err(|_| Error::from_hresult(E_FAIL))?,
+                ready: task.Enabled()?.as_bool()
+                    && enabled.as_bool()
+                    && run_level == TASK_RUNLEVEL_HIGHEST,
+            })
+        })
+    }
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    /// HKCU Run entry for this application.
     fn registry(enable: bool, start_minimized: bool) -> io::Result<()> {
-        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
         use winreg::RegKey;
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (key, _) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?;
         if enable {
+            let (key, _) = hkcu.create_subkey(RUN_KEY)?;
             let exe = std::env::current_exe()?;
             key.set_value("rasklad", &launch_command(&exe, start_minimized))?;
         } else {
-            let _ = key.delete_value("rasklad");
+            let result = hkcu
+                .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+                .and_then(|key| key.delete_value("rasklad"));
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
         }
         Ok(())
     }
@@ -605,8 +840,8 @@ mod imp {
     /// the process with the elevated token, so the app comes up with full
     /// rights and without a UAC prompt at logon. Registry and Startup-folder
     /// entries cannot do that.
-    fn task_args(exe: &std::path::Path, start_minimized: bool) -> Vec<String> {
-        vec![
+    fn task_args(exe: &std::path::Path, start_minimized: bool, replace: bool) -> Vec<String> {
+        let mut args = vec![
             "/Create".into(),
             "/TN".into(),
             TASK_NAME.into(),
@@ -614,19 +849,26 @@ mod imp {
             "ONLOGON".into(),
             "/RL".into(),
             "HIGHEST".into(),
-            "/F".into(),
             "/TR".into(),
             launch_command(exe, start_minimized),
-        ]
+        ];
+        if replace {
+            args.push("/F".into());
+        }
+        args
     }
 
     /// A logon task via schtasks.exe.
-    fn scheduled_task(enable: bool, start_minimized: bool) -> io::Result<()> {
-        let (args, op): (Vec<String>, &str) = if enable {
-            let exe = std::env::current_exe()?;
-            (task_args(&exe, start_minimized), "create")
-        } else {
-            (
+    fn scheduled_task(edit: TaskEdit, start_minimized: bool) -> io::Result<()> {
+        let (args, op) = match edit {
+            TaskEdit::Create | TaskEdit::Replace => {
+                let exe = std::env::current_exe()?;
+                (
+                    task_args(&exe, start_minimized, edit == TaskEdit::Replace),
+                    "create",
+                )
+            }
+            TaskEdit::Remove => (
                 vec![
                     "/Delete".into(),
                     "/TN".into(),
@@ -634,7 +876,7 @@ mod imp {
                     "/F".into(),
                 ],
                 "delete",
-            )
+            ),
         };
         let out = schtasks(&args)?;
         if out.status.success() {
@@ -656,7 +898,7 @@ mod imp {
 
         #[test]
         fn task_runs_with_highest_privileges() {
-            let joined = task_args(std::path::Path::new(EXE), true).join(" ");
+            let joined = task_args(std::path::Path::new(EXE), true, false).join(" ");
             assert!(joined.contains("/RL HIGHEST"), "{joined}");
             assert!(joined.contains("/SC ONLOGON"), "{joined}");
             assert!(
@@ -666,8 +908,16 @@ mod imp {
         }
 
         #[test]
+        fn create_does_not_force_replacement_of_an_unseen_task() {
+            for replace in [false, true] {
+                let args = task_args(std::path::Path::new(EXE), false, replace);
+                assert_eq!(args.iter().any(|arg| arg == "/F"), replace);
+            }
+        }
+
+        #[test]
         fn start_minimized_controls_the_argument() {
-            let joined = task_args(std::path::Path::new(EXE), false).join(" ");
+            let joined = task_args(std::path::Path::new(EXE), false, false).join(" ");
             assert!(!joined.contains("--minimized"), "{joined}");
             assert_eq!(launch_arguments(false), "");
             assert_eq!(launch_arguments(true), "--minimized");
@@ -700,6 +950,7 @@ mod tests {
         assert_eq!(cfg.caps_combo, CapsCombo::Win);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_preview_matches_what_will_be_written() {
         // Quoted, because the path usually has spaces in it.
@@ -738,6 +989,37 @@ mod tests {
         assert!(!AutostartState::Unknown.is_stale_but_valid());
         assert!(AutostartState::Unknown.message().is_some());
         assert!(AutostartState::Missing.is_broken());
+    }
+
+    #[test]
+    fn only_a_known_changed_task_is_replaced() {
+        assert_eq!(TaskEdit::plan(true, None), Some(TaskEdit::Create));
+        assert_eq!(TaskEdit::plan(true, Some(false)), Some(TaskEdit::Replace));
+        assert_eq!(TaskEdit::plan(true, Some(true)), None);
+        assert_eq!(TaskEdit::plan(false, None), None);
+        for matches in [true, false] {
+            assert_eq!(TaskEdit::plan(false, Some(matches)), Some(TaskEdit::Remove));
+        }
+    }
+
+    #[test]
+    fn both_scheduler_accounts_must_match_even_when_the_trigger_is_unfiltered() {
+        let check = |principal, filter| {
+            check_task_accounts(principal, filter, |user| {
+                if user == "caller" {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+        };
+        assert!(check("caller", None).is_ok());
+        assert!(check("caller", Some("caller")).is_ok());
+        for suspect in ["", "other", "unresolved"] {
+            assert!(check(suspect, None).is_err());
+            assert!(check(suspect, Some("caller")).is_err());
+            assert!(check("caller", Some(suspect)).is_err());
+        }
     }
 
     #[test]
