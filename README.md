@@ -6,34 +6,37 @@
 
 [RU](README.ru.md) / **EN**
 
-A small tray tool for Windows that switches the keyboard layout with a hotkey.
+Switch keyboard layouts with Caps Lock or your own hotkey. Rasklad lives in
+the Windows tray, with no installer or network access.
+
+**[Download for Windows x64](https://github.com/ProcessdNN/rasklad/releases/latest/download/rasklad.exe)** · [All releases](https://github.com/ProcessdNN/rasklad/releases)
 
 [![Release](https://img.shields.io/github/v/release/ProcessdNN/rasklad?logo=github)](https://github.com/ProcessdNN/rasklad/releases)
 [![CI](https://github.com/ProcessdNN/rasklad/actions/workflows/ci.yml/badge.svg)](https://github.com/ProcessdNN/rasklad/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows)]()
-[![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)]()
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-green)](LICENSE)
 
 </div>
 
-## Overview
+## Quick start
 
-Caps Lock is a dead key on most keyboards. Rasklad turns it into a layout
-switch. Press it, the layout changes, and the key itself never reaches the
-application, so caps mode does not turn on by accident.
+1. Download and run `rasklad.exe` on Windows 10 or 11 (x64).
+2. In a text editor, press `Caps Lock` to switch layouts. Press `Win+Caps` to
+   toggle Caps Lock itself.
+3. For a different shortcut, open Rasklad and select **Record**. To start
+   Rasklad when you sign in, turn on **Settings > Autostart**.
 
-The app lives in the notification area and has no window unless you open the
-settings. It is one exe with no installer, no runtime and no network access.
+Close the window to keep Rasklad in the tray. Left-click the tray icon for
+settings, right-click for the menu, or middle-click to toggle the hotkey.
 
 ## Features
 
-- **Any hotkey.** Record a combination like `Ctrl+Space` or `Alt+Q`, or a key
+- **Custom hotkey.** Record a combination like `Ctrl+Space` or `Alt+Q`, or a key
   that works on its own such as `F13` or `PrintScreen`. A bare modifier, or a
   letter with no modifier, is refused, and the window says why.
 - **Switching that does not depend on the system hotkey.** Rasklad asks the
   foreground window to activate the next layout instead of pressing
   `Alt+Shift` for you. It works on installs where that chord is unbound and
-  only `Win+Space` is left, and no language overlay appears.
+  only `Win+Space` is left. The normal switch does not open a language overlay.
 - **Caps Lock mode on your terms.** `Win+Caps` by default, or `Shift`, `Ctrl`,
   `Alt`, or nothing at all.
 - **Autostart, checked.** Registry, Startup folder or a scheduled task. On
@@ -50,26 +53,6 @@ settings. It is one exe with no installer, no runtime and no network access.
 - **No network.** No telemetry, no update check, no HTTP client in the
   dependency tree.
 
-## Install
-
-Download `rasklad.exe` from
-[**Releases**](https://github.com/ProcessdNN/rasklad/releases) and run it.
-Nothing else is needed: no installer, no runtime, no redistributable.
-
-Windows 10 and 11, 64-bit.
-
-The first launch opens the settings window. Turn on autostart there if you want
-the app back after a reboot.
-
-## Usage
-
-- Press the hotkey in any application. The layout switches, and the key does
-  not reach the application.
-- Press `Win+Caps` to toggle caps mode, or whichever combination is set in
-  Advanced.
-- Left click the tray icon for settings, right click for the menu, middle
-  click to turn the hotkey on and off.
-
 ## Settings
 
 | Control | What it does |
@@ -80,6 +63,10 @@ the app back after a reboot.
 | **Settings** → Advanced | Which combination toggles caps mode. |
 | **Settings** → Import / Export Settings | Copy selected settings or preview and apply settings from a line of text. |
 | **Settings** → Exit | Quit. Closing the window only hides it. |
+
+The config file is `%APPDATA%\rasklad\config.json`.
+
+## Transfer settings
 
 Export copies only the fields you tick. Select **Compact code** for a short line
 to share in a message. Import recognizes either format when you paste it and
@@ -96,8 +83,6 @@ are `enabled`, `hotkey`, `caps_combo`, `autostart` (`none`, `registry`,
 `startup`, or `task`), and `start_minimized`. The compact format starts with
 `rasklad:2:` and encodes the same selection in six hex digits. Neither format
 is encrypted. Neither contains paths or commands.
-
-The config file is `%APPDATA%\rasklad\config.json`.
 
 ## Build
 
