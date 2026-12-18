@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/icon.png" width="112" alt="Иконка Rasklad">
+<img src="assets/icon.png" width="237" alt="Иконка Rasklad">
 
 # Rasklad
 
