@@ -1,27 +1,222 @@
 name: release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version from Cargo.toml, without the v prefix
+        required: true
+        type: string
+      notes:
+        description: Release notes (Markdown)
+        required: true
+        type: string
+      dry_run:
+        description: Test and package without creating a tag or release
+        default: true
+        type: boolean
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release:
+  build:
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      exe_sha: ${{ steps.package.outputs.exe_sha }}
+      zip_sha: ${{ steps.package.outputs.zip_sha }}
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      RELEASE_VERSION: ${{ inputs.version }}
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test
-      - run: cargo build --release
-      - name: Package
+      - name: Validate release inputs
+        id: validate
         shell: pwsh
-        run: Compress-Archive target/release/rasklad.exe "rasklad-${{ github.ref_name }}-windows-x64.zip"
-      - uses: softprops/action-gh-release@v3
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main') {
+            throw 'Select the main branch to run this workflow.'
+          }
+          if ($env:RUNNER_ARCH -cne 'X64') {
+            throw 'This workflow requires a Windows x64 runner.'
+          }
+          if ($env:RELEASE_VERSION -cnotmatch '\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z') {
+            throw 'Enter a stable version such as 0.6.4, without the v prefix.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_NOTES) -or
+              [Text.Encoding]::UTF8.GetByteCount($env:RELEASE_NOTES) -gt 16384) {
+            throw 'Provide release notes of at most 16 KiB.'
+          }
+          "version=$env:RELEASE_VERSION" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v7
         with:
-          files: |
-            target/release/rasklad.exe
-            rasklad-${{ github.ref_name }}-windows-x64.zip
-          generate_release_notes: true
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+
+      - name: Check commit and Cargo version
+        shell: pwsh
+        run: |
+          $headSha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $headSha -cne $env:GITHUB_SHA) {
+            throw 'The checked-out commit does not match the workflow run.'
+          }
+          $json = cargo metadata --format-version 1 --locked --filter-platform $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed. Check Cargo.lock.' }
+          $metadata = $json | ConvertFrom-Json
+          $package = $metadata.packages | Where-Object { $_.id -ceq $metadata.resolve.root }
+          if ($package.name -cne 'rasklad' -or $package.version -cne $env:RELEASE_VERSION) {
+            throw 'The requested version does not match the locked Rasklad package.'
+          }
+
+      - name: Test and build (MSVC)
+        shell: pwsh
+        run: |
+          cargo test --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed.' }
+          cargo build --release --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release build failed.' }
+
+      - name: Package and verify both assets
+        id: package
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'rasklad-dist'
+          New-Item -ItemType Directory -Path $dist | Out-Null
+          $exe = Join-Path $dist 'rasklad.exe'
+          $zip = Join-Path $dist "rasklad-v${env:RELEASE_VERSION}-windows-x64.zip"
+          Copy-Item "target/$env:TARGET/release/rasklad.exe" $exe
+          if ((Get-Item -LiteralPath $exe).Length -le 0) { throw 'The executable is empty.' }
+          $exeSha = (Get-FileHash -LiteralPath $exe).Hash
+          Compress-Archive -LiteralPath $exe -DestinationPath $zip
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            if ($archive.Entries.Count -ne 1 -or $archive.Entries[0].FullName -cne 'rasklad.exe') {
+              throw 'The zip must contain exactly rasklad.exe.'
+            }
+            $stream = $archive.Entries[0].Open()
+            try {
+              if ((Get-FileHash -InputStream $stream).Hash -cne $exeSha) {
+                throw 'The executable in the zip differs from the standalone file.'
+              }
+            } finally { $stream.Dispose() }
+          } finally { $archive.Dispose() }
+          "exe_sha=$($exeSha.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "zip_sha=$((Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rasklad-release
+          path: ${{ runner.temp }}/rasklad-dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.dry_run }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.build.outputs.version }}
+      cancel-in-progress: false
+
+    steps:
+      # No source checkout or build tools have access to the write token.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rasklad-release
+          path: dist
+
+      - name: Verify the build artifacts
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          EXE_SHA: ${{ needs.build.outputs.exe_sha }}
+          ZIP_SHA: ${{ needs.build.outputs.zip_sha }}
+        run: |
+          printf '%s  %s\n' "$EXE_SHA" dist/rasklad.exe \
+            "$ZIP_SHA" "dist/rasklad-v$VERSION-windows-x64.zip" | sha256sum --strict --check
+
+      - name: Publish the verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+          EXE_SHA: ${{ needs.build.outputs.exe_sha }}
+          ZIP_SHA: ${{ needs.build.outputs.zip_sha }}
+        run: |
+          tag="v$VERSION"
+          ref="refs/tags/$tag"
+          repo="repos/$GITHUB_REPOSITORY"
+          require_main_tip() {
+            local tip
+            tip=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
+            if [[ "$GITHUB_REF" != refs/heads/main || "$tip" != "$GITHUB_SHA" ]]; then
+              echo 'main changed since dispatch. Run again from the current main.' >&2
+              exit 1
+            fi
+          }
+          require_main_tip
+
+          gh api "$repo/git/matching-refs/tags/$tag" |
+            jq -e --arg ref "$ref" 'all(.[]; .ref != $ref)' >/dev/null ||
+            { echo "Tag $tag already exists or could not be checked." >&2; exit 1; }
+          gh api "$repo/releases?per_page=100" --paginate |
+            jq -se --arg tag "$tag" 'length > 0 and all(.[]; all(.[]; .tag_name != $tag))' >/dev/null ||
+            { echo "Release $tag already exists or could not be checked." >&2; exit 1; }
+
+          # Do not publish until GitHub reports that both uploads match the files.
+          draft=$(jq -n --arg tag "$tag" --arg sha "$GITHUB_SHA" --arg body "$RELEASE_NOTES" \
+            '{tag_name: $tag, target_commitish: $sha, name: $tag, body: $body, draft: true}' |
+            gh api "$repo/releases" --method POST --input -)
+          id=$(jq -er --arg tag "$tag" --arg sha "$GITHUB_SHA" \
+            'select(.draft and .tag_name == $tag and .target_commitish == $sha) | .id | numbers' <<< "$draft")
+          endpoint="$repo/releases/$id"
+
+          for asset in dist/rasklad.exe "dist/rasklad-$tag-windows-x64.zip"; do
+            name=${asset##*/}
+            digest="sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)"
+            size=$(wc -c < "$asset")
+            result=$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
+              curl --config - --silent --show-error --fail-with-body \
+                -H 'Content-Type: application/octet-stream' --data-binary "@$asset" \
+                "https://uploads.github.com/$endpoint/assets?name=$name")
+            jq -e --arg name "$name" --arg digest "$digest" --argjson size "$size" \
+              '.name == $name and .state == "uploaded" and .digest == $digest and .size == $size' \
+              <<< "$result" >/dev/null || { echo "Upload verification failed: $name" >&2; exit 1; }
+          done
+
+          if ! gh api "$endpoint" | jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" \
+            --arg notes "$RELEASE_NOTES" --arg exe "sha256:$EXE_SHA" --arg zip "sha256:$ZIP_SHA" \
+            '.draft and .tag_name == $tag and .target_commitish == $sha and .body == $notes
+             and (.assets | length == 2 and all(.[]; .state == "uploaded")
+                  and any(.[]; .name == "rasklad.exe" and .digest == $exe)
+                  and any(.[]; .name == ("rasklad-" + $tag + "-windows-x64.zip") and .digest == $zip))' \
+            >/dev/null; then
+            echo "Draft $tag changed or its assets could not be verified." >&2
+            exit 1
+          fi
+
+          require_main_tip
+          # Ref creation fails if anything created this tag after the preflight.
+          gh api "$repo/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent
+          tagged=$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)
+          if [[ "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag does not point to the verified commit." >&2
+            exit 1
+          fi
+          gh api "$endpoint" --method PATCH -F draft=false |
+            jq -er --arg tag "$tag" 'select(.draft == false and .tag_name == $tag) | .html_url'
