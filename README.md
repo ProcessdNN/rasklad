@@ -76,22 +76,26 @@ the app back after a reboot.
 |---|---|
 | Enabled | Master switch for the hotkey. |
 | Hotkey, Record | Press the combination. `Esc` cancels. |
-| **Settings** → Import / Export Settings | Copy selected settings or preview and apply settings from a line of text. |
 | **Settings** → Autostart | Registry Run key, Startup folder shortcut or a logon task. |
 | **Settings** → Advanced | Which combination toggles caps mode. |
+| **Settings** → Import / Export Settings | Copy selected settings or preview and apply settings from a line of text. |
 | **Settings** → Exit | Quit. Closing the window only hides it. |
 
-Export copies only the fields you tick. Import shows current and incoming values
-before you apply anything; missing and unchecked fields stay as they are.
-Autostart and Start minimized are unchecked by default. Import asks for explicit
-confirmation of Windows autostart changes. Windows may prompt for approval.
-To switch from Scheduled task to Registry or Startup folder, first turn off the
-scheduled task in Autostart, then select the new method. This keeps changes to
-the current user's Run key and Startup folder out of the elevated helper.
+Export copies only the fields you tick. Select **Compact code** for a short line
+to share in a message. Import recognizes either format when you paste it and
+shows current and incoming values. Nothing changes until you apply the selected
+settings. Missing and unchecked fields stay as they are.
 
-The transfer is plain text: `rasklad:1:` and a compact JSON object. Its only
-keys are `enabled`, `hotkey`, `caps_combo`, `autostart` (`none` / `registry` /
-`startup` / `task`), and `start_minimized`. It contains no executable paths.
+Autostart and Start minimized are unchecked by default on import. Import asks
+for explicit confirmation of Windows autostart changes. Windows may prompt for
+approval. To switch from Scheduled task to Registry or Startup folder, first
+turn off the scheduled task in Autostart, then select the new method.
+
+The readable format is `rasklad:1:` followed by a JSON object. Its only keys
+are `enabled`, `hotkey`, `caps_combo`, `autostart` (`none`, `registry`,
+`startup`, or `task`), and `start_minimized`. The compact format starts with
+`rasklad:2:` and encodes the same selection in six hex digits. Neither format
+is encrypted. Neither contains paths or commands.
 
 The config file is `%APPDATA%\rasklad\config.json`.
 

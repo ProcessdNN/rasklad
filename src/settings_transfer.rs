@@ -1,5 +1,7 @@
 //! Versioned, portable settings. This module never touches the OS or disk.
 
+mod compact;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::{AutostartMethod, CapsCombo, Config};
@@ -128,6 +130,10 @@ impl Transfer {
         next
     }
 
+    pub(crate) fn changes(&self, current: &Config) -> bool {
+        self.apply(current) != *current
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         if *self == Self::default() {
             return Err("Select at least one setting.");
@@ -141,22 +147,106 @@ impl Transfer {
     }
 }
 
-pub(crate) fn decode(input: &str) -> Result<Transfer, &'static str> {
+/// Parsing the input never changes the current configuration.
+#[derive(Default)]
+pub(crate) struct Preview(Option<Result<Transfer, String>>);
+
+impl Preview {
+    pub(crate) fn update(&mut self, input: &str, too_large: bool) {
+        self.0 = if too_large {
+            Some(Err("Settings text exceeds 4096 bytes.".into()))
+        } else if input.is_empty() {
+            None
+        } else {
+            Some(decode(input))
+        };
+    }
+
+    pub(crate) fn data(&self) -> Option<Transfer> {
+        self.0.as_ref()?.as_ref().ok().copied()
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.0.as_ref()?.as_ref().err().map(String::as_str)
+    }
+}
+
+pub(crate) fn decode(input: &str) -> Result<Transfer, String> {
     if input.len() > MAX_BYTES {
-        return Err("Settings text exceeds 4096 bytes.");
+        return Err("Settings text exceeds 4096 bytes.".into());
     }
     if input.contains(['\r', '\n']) {
-        return Err("Paste a single line of settings.");
+        return Err("Paste a single line of settings.".into());
     }
-    let json = input
-        .strip_prefix(PREFIX)
-        .ok_or("Unsupported settings format or version.")?;
-    if !json.trim_start().starts_with('{') {
-        return Err("Expected a JSON settings object.");
+    let tail = input
+        .strip_prefix("rasklad:")
+        .ok_or("This is not a Rasklad settings line.")?;
+    let (version, payload) = tail
+        .split_once(':')
+        .ok_or("The settings line is missing its version or payload.")?;
+    match version {
+        "1" => {
+            if !payload.trim_start().starts_with('{') {
+                return Err("Expected a JSON settings object.".into());
+            }
+            let data: Transfer =
+                serde_json::from_str(payload).map_err(|e| describe_error(&e, payload))?;
+            data.validate()?;
+            Ok(data)
+        }
+        "2" => compact::decode(payload).map_err(String::from),
+        _ => Err("Unsupported settings version. This build reads versions 1 and 2.".into()),
     }
-    let transfer: Transfer = serde_json::from_str(json).map_err(|_| "Invalid settings object.")?;
-    transfer.validate()?;
-    Ok(transfer)
+}
+
+fn describe_error(error: &serde_json::Error, payload: &str) -> String {
+    // Invalid settings are never applied, including the recognized fields.
+    // Keep the error single-line and bounded even for arbitrary pasted text.
+    fn printable(text: &str, limit: usize) -> String {
+        text.chars()
+            .take(limit)
+            .map(|c| {
+                if c.is_ascii_graphic() || c == ' ' {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect()
+    }
+    let detail = printable(&error.to_string(), 160);
+    let mut message = format!("Invalid settings: {detail}.");
+    if error.is_data() && !detail.starts_with("duplicate field") {
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(payload) {
+            let mut recognized = Vec::new();
+            let mut unread = Vec::new();
+            for (name, value) in fields {
+                let field =
+                    serde_json::Value::Object([(name.clone(), value)].into_iter().collect());
+                let valid = serde_json::from_value::<Transfer>(field)
+                    .is_ok_and(|data| data.validate().is_ok());
+                if valid {
+                    recognized.push(name);
+                } else if unread.len() < 5 {
+                    unread.push(printable(&name, 32));
+                }
+            }
+            if !unread.is_empty() {
+                message.push_str(&format!(" Cannot read: {}.", unread.join(", ")));
+            }
+            if !recognized.is_empty() {
+                message.push_str(&format!(
+                    " Recognized: {}. Nothing applied.",
+                    recognized.join(", ")
+                ));
+            }
+        }
+    }
+    message
+}
+
+pub(crate) fn encode_compact(data: &Transfer) -> Result<String, &'static str> {
+    compact::encode(data)
 }
 
 pub(crate) fn encode(data: &Transfer) -> Result<String, &'static str> {
@@ -168,6 +258,113 @@ pub(crate) fn encode(data: &Transfer) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_examples_are_short_and_preserve_unselected_fields() {
+        let json = r#"rasklad:1:{"enabled":false,"caps_combo":"Shift"}"#;
+        let data = decode(json).unwrap();
+        assert_eq!(encode_compact(&data), Ok("rasklad:2:120000".into()));
+        assert_eq!(decode("rasklad:2:120000"), Ok(data));
+        let full = Transfer {
+            enabled: Some(true),
+            hotkey: Some(Hotkey::default()),
+            caps_combo: Some(CapsCombo::Win),
+            autostart: Some(AutostartMethod::None),
+            start_minimized: Some(true),
+        };
+        assert_eq!(encode_compact(&full).unwrap(), "rasklad:2:a51014");
+        assert_eq!(decode("rasklad:2:a51014"), Ok(full));
+        assert!(encode_compact(&full).unwrap().len() < encode(&full).unwrap().len());
+        assert_eq!(
+            decode("rasklad:2:000014").unwrap().hotkey,
+            Some(Hotkey::default())
+        );
+        assert!(encode_compact(&Transfer::default()).is_err());
+    }
+
+    #[test]
+    fn compact_round_trips_switches_methods_and_modifier_bits() {
+        let caps = CapsCombo::ALL.into_iter().map(Some).chain([None]);
+        let methods = AutostartMethod::ALL
+            .into_iter()
+            .chain([AutostartMethod::None])
+            .map(Some)
+            .chain([None]);
+        for caps_combo in caps {
+            for autostart in methods.clone() {
+                for enabled in [None, Some(false), Some(true)] {
+                    for start_minimized in [None, Some(false), Some(true)] {
+                        for mods in 0..16 {
+                            let data = Transfer {
+                                enabled,
+                                caps_combo,
+                                autostart,
+                                start_minimized,
+                                hotkey: Some(Hotkey {
+                                    vk: 0x70,
+                                    ctrl: mods & 1 != 0,
+                                    alt: mods & 2 != 0,
+                                    shift: mods & 4 != 0,
+                                    win: mods & 8 != 0,
+                                }),
+                            };
+                            let line = encode_compact(&data).unwrap();
+                            assert_eq!(line.len(), 16);
+                            assert_eq!(decode(&line), Ok(data));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_paste_replaces_the_previous_preview_without_applying_it() {
+        let mut preview = Preview::default();
+        for bad in [
+            "000000", "300000", "c00000", "060000", "005000", "000100", "0000ff", "000011",
+            "000041", "00001", "0000140", "+00014", "00 014", "eé000",
+        ] {
+            preview.update("rasklad:2:120000", false);
+            assert!(preview.data().is_some());
+            preview.update(&format!("rasklad:2:{bad}"), false);
+            assert!(preview.data().is_none(), "{bad}");
+            assert!(preview.error().is_some());
+        }
+        preview.update("rasklad:2:120000", true);
+        assert!(preview.data().is_none());
+        assert!(preview.error().unwrap().contains("4096"));
+        preview.update("", false);
+        assert!(preview.data().is_none() && preview.error().is_none());
+        preview.update("rasklad:9:120000", false);
+        assert!(preview
+            .error()
+            .unwrap()
+            .contains("Unsupported settings version"));
+        preview.update("120000", false);
+        assert!(preview.error().unwrap().contains("not a Rasklad"));
+        preview.update(
+            r#"rasklad:1:{"caps_combo":"Shift","autostart":"broken"}"#,
+            false,
+        );
+        assert!(preview.data().is_none());
+        let message = preview.error().unwrap();
+        assert!(message.contains("Cannot read: autostart"));
+        assert!(message.contains("Recognized: caps_combo"));
+    }
+
+    #[test]
+    fn matching_settings_are_not_changes() {
+        let cfg = Config::default();
+        assert!(!Transfer::default().changes(&cfg));
+        let mut selection = Transfer {
+            enabled: Some(cfg.enabled),
+            ..Transfer::default()
+        };
+        assert!(!selection.changes(&cfg));
+        selection.enabled = Some(!cfg.enabled);
+        assert!(selection.changes(&cfg));
+    }
 
     #[test]
     fn a_scheduled_task_must_be_removed_before_a_per_user_replacement() {
@@ -307,9 +504,15 @@ mod tests {
         text.push_str(&" ".repeat(MAX_BYTES - text.len()));
         assert_eq!(decode(&text).unwrap().hotkey, Some(Hotkey::default()));
         text.push(' ');
-        assert_eq!(decode(&text), Err("Settings text exceeds 4096 bytes."));
+        assert_eq!(
+            decode(&text),
+            Err("Settings text exceeds 4096 bytes.".into())
+        );
         let multibyte = format!(r#"{PREFIX}{{"unknown":"{}"}}"#, "é".repeat(MAX_BYTES / 2));
-        assert_eq!(decode(&multibyte), Err("Settings text exceeds 4096 bytes."));
+        assert_eq!(
+            decode(&multibyte),
+            Err("Settings text exceeds 4096 bytes.".into())
+        );
         for vk in [0, 17, 91, 255, 256, u32::MAX] {
             let text = format!(r#"{PREFIX}{{"hotkey":{{"vk":{vk},"ctrl":true}}}}"#);
             assert!(decode(&text).is_err(), "{vk}");

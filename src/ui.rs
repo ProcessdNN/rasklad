@@ -30,6 +30,16 @@ mod transfer;
 
 type ImportResult = Result<&'static str, &'static str>;
 
+/// Explanations can be selected and copied for translation. Controls keep
+/// their usual click and keyboard behavior.
+fn explanation(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(egui::Label::new(text).selectable(true))
+}
+
+fn colored_explanation(ui: &mut egui::Ui, color: egui::Color32, text: &str) -> egui::Response {
+    explanation(ui, egui::RichText::new(text).color(color))
+}
+
 /// The standard egui toggle switch (as in the egui demo): an animated
 /// pill with a sliding knob.
 fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
@@ -73,9 +83,9 @@ enum MenuAction {
 }
 
 const MENU_ITEMS: [(MenuAction, &str); 4] = [
-    (MenuAction::Transfer, "Import / Export Settings…"),
     (MenuAction::Autostart, "Autostart…"),
     (MenuAction::Advanced, "Advanced…"),
+    (MenuAction::Transfer, "Import / Export Settings…"),
     (MenuAction::Exit, "Exit"),
 ];
 
@@ -732,6 +742,7 @@ impl App {
             .with_title(title)
             .with_inner_size(size)
             .with_resizable(false)
+            .with_maximize_button(false)
             .with_icon(self.icon.clone());
         if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
             let c = outer.center();
@@ -761,7 +772,7 @@ impl App {
                 }
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.add_space(2.0);
-                    ui.label("Reset everything to its defaults?");
+                    explanation(ui, "Reset everything to its defaults?");
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
@@ -771,7 +782,7 @@ impl App {
                         .selectable(true),
                     );
                     ui.add_space(8.0);
-                    ui.label("Remove the autostart entry as well?");
+                    explanation(ui, "Remove the autostart entry as well?");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Keep autostart").clicked() {
@@ -899,7 +910,7 @@ impl App {
                     }
                     if self.diag_copied {
                         ui.add_space(2.0);
-                        ui.label("Copied to clipboard.");
+                        explanation(ui, "Copied to clipboard.");
                     }
 
                     ui.add_space(10.0);
@@ -919,7 +930,8 @@ impl App {
                     }
                     if armed {
                         ui.add_space(2.0);
-                        ui.label(
+                        explanation(
+                            ui,
                             egui::RichText::new("Click again to continue.")
                                 .weak()
                                 .size(11.0),
@@ -1032,7 +1044,8 @@ impl App {
                     // only it does so without a UAC prompt.
                     if sel != AutostartMethod::None && !sel.requires_admin() {
                         ui.add_space(8.0);
-                        ui.colored_label(
+                        colored_explanation(
+                            ui,
                             warn_color(ui),
                             "Starts without administrator rights. The scheduled task is the only \
                              method that starts elevated, and it does so without a UAC prompt.",
@@ -1042,7 +1055,8 @@ impl App {
                     if self.shared.autostart_pending.load(Ordering::SeqCst) {
                         ui.add_space(6.0);
                         let needs_uac = sel.requires_admin() && !elevation::is_elevated();
-                        ui.colored_label(
+                        colored_explanation(
+                            ui,
                             quiet_color(ui),
                             if needs_uac {
                                 "Waiting for the UAC prompt…"
@@ -1053,11 +1067,11 @@ impl App {
                     }
                     if let Some(note) = &self.autostart_note {
                         ui.add_space(6.0);
-                        ui.colored_label(warn_color(ui), note.as_str());
+                        colored_explanation(ui, warn_color(ui), note.as_str());
                     }
                     if let Some(err) = self.shared.autostart_error.lock().unwrap().as_deref() {
                         ui.add_space(6.0);
-                        ui.colored_label(error_color(ui), err);
+                        colored_explanation(ui, error_color(ui), err);
                     }
                     fit_height(ctx, ui, width);
                 });
@@ -1139,7 +1153,7 @@ impl App {
                         egui::vec2(content_w, MENU_ITEM_H),
                         egui::Sense::click(),
                     );
-                    if focus_menu && action == MenuAction::Transfer {
+                    if focus_menu && action == MENU_ITEMS[0].0 {
                         resp.request_focus();
                     }
                     resp.widget_info(|| {
@@ -1348,7 +1362,7 @@ impl eframe::App for App {
                 ui.label("Hotkey:");
                 ui.monospace(cfg.hotkey.display());
                 if self.recording {
-                    ui.label("press keys…");
+                    explanation(ui, "press keys…");
                     if ui.button("Cancel").clicked() {
                         self.recording = false;
                         self.record_hint = None;
@@ -1379,7 +1393,7 @@ impl eframe::App for App {
             if self.recording {
                 if let Some(hint) = &self.record_hint {
                     ui.add_space(2.0);
-                    ui.colored_label(warn_color(ui), hint.as_str());
+                    colored_explanation(ui, warn_color(ui), hint.as_str());
                 }
             }
 
@@ -1408,11 +1422,11 @@ impl eframe::App for App {
                 });
             }
             if let Some(err) = &self.admin_status {
-                ui.colored_label(error_color(ui), err.as_str());
+                colored_explanation(ui, error_color(ui), err.as_str());
             }
 
             if self.shared.settings_save_failed.load(Ordering::SeqCst) {
-                ui.colored_label(error_color(ui), "Settings were not saved.");
+                colored_explanation(ui, error_color(ui), "Settings were not saved.");
                 fit_height(ctx, ui, 340.0);
             }
 
@@ -1587,6 +1601,7 @@ pub fn run(
         .with_title("Rasklad")
         .with_inner_size([340.0, height])
         .with_resizable(false)
+        .with_maximize_button(false)
         .with_visible(visible)
         .with_icon(icon.clone());
     if !visible {

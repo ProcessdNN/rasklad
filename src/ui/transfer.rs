@@ -1,5 +1,7 @@
 use eframe::egui;
 
+use super::{colored_explanation, explanation};
+
 use crate::config::{AutostartMethod, Config};
 use crate::settings_transfer::{self, AutostartUpdate, Transfer};
 
@@ -52,19 +54,19 @@ fn preview_rows(current: &Config, incoming: Transfer) -> [Option<String>; 5] {
     [
         incoming
             .enabled
-            .map(|v| format!("{} → {}", on_off(current.enabled), on_off(v))),
+            .map(|v| format!("{} -> {}", on_off(current.enabled), on_off(v))),
         incoming
             .hotkey
-            .map(|v| format!("{} → {}", current.hotkey.display(), v.display())),
+            .map(|v| format!("{} -> {}", current.hotkey.display(), v.display())),
         incoming
             .caps_combo
-            .map(|v| format!("{} → {}", current.caps_combo.title(), v.title())),
+            .map(|v| format!("{} -> {}", current.caps_combo.title(), v.title())),
         incoming
             .autostart
-            .map(|v| format!("{} → {}", current.autostart.title(), v.title())),
+            .map(|v| format!("{} -> {}", current.autostart.title(), v.title())),
         incoming
             .start_minimized
-            .map(|v| format!("{} → {}", on_off(current.start_minimized), on_off(v))),
+            .map(|v| format!("{} -> {}", on_off(current.start_minimized), on_off(v))),
     ]
 }
 
@@ -112,9 +114,10 @@ impl egui::TextBuffer for ImportText {
 pub(super) struct Panel {
     tab: Tab,
     exporting: Selection,
+    compact: bool,
     copied: Option<String>,
     text: ImportText,
-    preview: Option<Transfer>,
+    preview: settings_transfer::Preview,
     importing: Selection,
     result: Option<Result<&'static str, &'static str>>,
 }
@@ -124,9 +127,10 @@ impl Default for Panel {
         Self {
             tab: Tab::Export,
             exporting: Selection::EXPORT,
+            compact: false,
             copied: None,
             text: ImportText::default(),
-            preview: None,
+            preview: settings_transfer::Preview::default(),
             importing: Selection::IMPORT,
             result: None,
         }
@@ -161,39 +165,51 @@ impl Panel {
     }
 
     fn export(&mut self, ui: &mut egui::Ui, current: &Config) -> Option<Action> {
-        ui.label("Choose settings to include.");
+        explanation(ui, "Choose settings to include.");
         for (on, label) in self.exporting.0.iter_mut().zip(FIELDS) {
             if ui.checkbox(on, label).changed() {
                 self.copied = None;
             }
         }
-
-        ui.add_space(6.0);
-        match settings_transfer::encode(&self.exporting.filter(from_config(current))) {
-            Ok(line) => {
-                ui.label("Settings text (not encrypted):");
-                egui::ScrollArea::horizontal()
-                    .id_salt("transfer-output")
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&line).monospace())
-                                .extend()
-                                .selectable(false),
-                        );
-                    });
-                if ui.button("Copy settings text").clicked() {
-                    ui.ctx().copy_text(line.clone());
-                    self.copied = Some(line.clone());
-                }
-                if self.copied.as_ref() == Some(&line) {
-                    ui.label("Copied.");
-                }
-            }
+        ui.separator();
+        if ui.checkbox(&mut self.compact, "Compact code").changed() {
+            self.copied = None;
+        }
+        explanation(ui, "Settings text is not encrypted.");
+        let selection = self.exporting.filter(from_config(current));
+        let encoded = if self.compact {
+            settings_transfer::encode_compact(&selection)
+        } else {
+            settings_transfer::encode(&selection)
+        };
+        match &encoded {
+            Ok(line) => export_line(ui, line),
             Err(message) => {
-                ui.label(message);
+                explanation(ui, *message);
             }
         }
-        ui.button("Close").clicked().then_some(Action::Close)
+        let close = ui
+            .horizontal(|ui| {
+                if ui
+                    .add_enabled(encoded.is_ok(), egui::Button::new("Copy"))
+                    .clicked()
+                {
+                    if let Ok(line) = &encoded {
+                        ui.ctx().copy_text(line.clone());
+                        self.copied = Some(line.clone());
+                    }
+                }
+                ui.button("Close").clicked()
+            })
+            .inner;
+        if self
+            .copied
+            .as_ref()
+            .is_some_and(|copied| encoded.as_ref().ok() == Some(copied))
+        {
+            explanation(ui, egui::RichText::new("Copied.").weak());
+        }
+        close.then_some(Action::Close)
     }
 
     fn import(
@@ -204,9 +220,9 @@ impl Panel {
         blocked: bool,
         elevated: bool,
     ) -> Option<Action> {
-        ui.label("Paste one line of settings text.");
+        explanation(ui, "Paste a settings line. Preview makes no changes.");
         ui.add_enabled_ui(!pending, |ui| {
-            egui::ScrollArea::vertical()
+            let changed = egui::ScrollArea::vertical()
                 .id_salt("transfer-input")
                 .max_height(45.0)
                 .show(ui, |ui| {
@@ -217,35 +233,26 @@ impl Panel {
                         .desired_rows(1)
                         .desired_width(ui.available_width())
                         .font(egui::TextStyle::Monospace);
-                    if ui.add(edit).changed() {
-                        self.preview = None;
-                        self.result = None;
-                    }
-                });
-            if std::mem::take(&mut self.text.too_large) {
-                self.text.value.clear();
-                self.preview = None;
-                self.result = Some(Err("Settings text exceeds 4096 bytes."));
-            }
-            if ui
-                .add_enabled(!self.text.value.is_empty(), egui::Button::new("Preview"))
-                .clicked()
-            {
+                    ui.add(edit).changed()
+                })
+                .inner;
+            let too_large = std::mem::take(&mut self.text.too_large);
+            if changed || too_large {
+                if too_large {
+                    self.text.value.clear();
+                }
                 self.importing = Selection::IMPORT;
                 self.result = None;
-                self.preview = match settings_transfer::decode(&self.text.value) {
-                    Ok(data) => Some(data),
-                    Err(message) => {
-                        self.result = Some(Err(message));
-                        None
-                    }
-                };
+                self.preview.update(&self.text.value, too_large);
             }
         });
 
         let mut selected = Transfer::default();
-        if let Some(incoming) = self.preview {
-            ui.label("Choose settings to apply (current → incoming):");
+        if let Some(message) = self.preview.error() {
+            colored_explanation(ui, super::error_color(ui), message);
+        }
+        if let Some(incoming) = self.preview.data() {
+            explanation(ui, "Choose settings to apply (current -> incoming):");
             ui.add_enabled_ui(!pending, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("transfer-fields")
@@ -259,9 +266,12 @@ impl Panel {
                             .zip(preview_rows(current, incoming))
                         {
                             if let Some(values) = values {
-                                if ui.checkbox(on, format!("{field}: {values}")).changed() {
-                                    self.result = None;
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.checkbox(on, field).changed() {
+                                        self.result = None;
+                                    }
+                                    explanation(ui, values);
+                                });
                             }
                         }
                     });
@@ -269,10 +279,20 @@ impl Panel {
             selected = self.importing.filter(incoming);
         }
 
+        let changed = selected.changes(current);
+        if self.preview.data().is_some() && !changed {
+            let note = if selected == Transfer::default() {
+                "Select at least one setting."
+            } else {
+                "The selected settings already match."
+            };
+            explanation(ui, egui::RichText::new(note).weak());
+        }
         let update = AutostartUpdate::between(current, &selected.apply(current));
         let task_removal_first = update.is_some_and(AutostartUpdate::requires_task_removal_first);
         if task_removal_first {
-            ui.label(
+            explanation(
+                ui,
                 "Turn off the scheduled task in Autostart before choosing a different method.",
             );
         } else if let Some(update) = update {
@@ -288,26 +308,26 @@ impl Panel {
             } else {
                 "This replaces the existing Windows autostart entry.".to_owned()
             };
-            ui.label(effect);
+            explanation(ui, effect);
             if update.method.requires_admin() && update.previous != update.method {
-                ui.label("The scheduled task starts Rasklad as administrator.");
+                explanation(ui, "The scheduled task starts Rasklad as administrator.");
             }
             if update.needs_admin() && !elevated {
-                ui.label("Windows may ask for administrator approval.");
+                explanation(ui, "Windows may ask for administrator approval.");
             }
         }
         if pending {
-            ui.label("Applying Windows change…");
+            explanation(ui, "Applying Windows change…");
         } else if blocked {
-            ui.label("Wait for the current autostart operation.");
+            explanation(ui, "Wait for the current autostart operation.");
         }
         if let Some(result) = self.result {
             match result {
                 Ok(message) => {
-                    ui.label(message);
+                    explanation(ui, message);
                 }
                 Err(message) => {
-                    ui.colored_label(super::error_color(ui), message);
+                    colored_explanation(ui, super::error_color(ui), message);
                 }
             }
         }
@@ -321,7 +341,7 @@ impl Panel {
             };
             if ui
                 .add_enabled(
-                    !blocked && !pending && !task_removal_first && selected != Transfer::default(),
+                    !blocked && !pending && !task_removal_first && changed,
                     egui::Button::new(label),
                 )
                 .clicked()
@@ -336,6 +356,43 @@ impl Panel {
             }
         });
         action
+    }
+}
+
+fn export_line(ui: &mut egui::Ui, line: &str) {
+    let frame = egui::Frame::new()
+        .inner_margin(4)
+        .corner_radius(3)
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.inactive.bg_stroke)
+        .show(ui, |ui| {
+            // Reserve a strip under the text. Growing the floating handle on
+            // hover would otherwise hide the last few characters.
+            let scroll = &mut ui.spacing_mut().scroll;
+            scroll.floating = true;
+            scroll.bar_width = 4.0;
+            scroll.floating_width = 3.0;
+            scroll.floating_allocated_width = 6.0;
+            egui::ScrollArea::horizontal()
+                .id_salt("transfer-output")
+                .auto_shrink([false, true])
+                .drag_to_scroll(false)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(line).monospace())
+                            .extend()
+                            .selectable(true),
+                    );
+                });
+        });
+    if frame.response.contains_pointer() {
+        let color = ui.visuals().widgets.hovered.bg_stroke.color;
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            3,
+            (1.0, color),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
